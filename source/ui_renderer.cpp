@@ -156,6 +156,9 @@ void UIRenderer::shutdown() {
     for (auto& entry : widgetFonts_) TTF_CloseFont(entry.second);
     widgetFonts_.clear();
     artworkTransitions_.clear();
+    marquees_.clear();
+    for (auto* layer : rotationLayers_) SDL_DestroyTexture(layer);
+    rotationLayers_.clear();
     if (wordmarkFont_) { TTF_CloseFont(wordmarkFont_); wordmarkFont_ = nullptr; }
     IMG_Quit();
 
@@ -373,6 +376,52 @@ void UIRenderer::drawText(TTF_Font* font, const std::string& text, int x, int y,
     SDL_SetTextureAlphaMod(tex, color.a);
     SDL_Rect dst = { drawX, drawY, texW, texH };
     SDL_RenderCopy(renderer_, tex, nullptr, &dst);
+}
+
+void UIRenderer::drawScrollingText(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center, int maxWidth, bool rightAlign, bool dropShadow, bool vCenter) {
+    const int width = getTextWidth(font, text);
+    constexpr int widestTexture = 4096;
+    if (!animate_ || maxWidth < 40 || width <= maxWidth || width > widestTexture) {
+        drawText(font, text, x, y, color, center, maxWidth, rightAlign, dropShadow, vCenter);
+        return;
+    }
+    const auto now = SDL_GetTicks64();
+    const int left = center ? x - maxWidth / 2 : (rightAlign ? x - maxWidth : x);
+    auto& marquee = marquees_[{text, left, y, maxWidth}];
+    if (marquee.started == 0) marquee.started = now;
+    marquee.lastSeen = now;
+    const auto step = marqueeStep(width - maxWidth, now - marquee.started);
+    if (step.moving) needsMotion(Motion::Smooth);
+
+    const int height = TTF_FontHeight(font);
+    const SDL_Rect window{left, center || vCenter ? y - height : y, maxWidth, height * 2};
+    SDL_Rect previous{}, visible = window;
+    SDL_RenderGetClipRect(renderer_, &previous);
+    if (!SDL_RectEmpty(&previous) && !SDL_IntersectRect(&window, &previous, &visible)) return;
+    SDL_RenderSetClipRect(renderer_, &visible);
+    drawText(font, text, left - step.offset, y, color, false, 0, false, dropShadow, center || vCenter);
+    SDL_RenderSetClipRect(renderer_, SDL_RectEmpty(&previous) ? nullptr : &previous);
+}
+
+SDL_Texture* UIRenderer::artworkTexture(const DeckState& state, const std::string& id, Uint64 now, int* w, int* h) {
+    if (animate_ && state.isAnimating(id)) needsMotion(Motion::Frames);
+    return state.getResourceTexture(id, w, h, animate_ ? now : 0);
+}
+
+SDL_Texture* UIRenderer::rotationLayer() {
+    const auto depth = static_cast<size_t>(rotationDepth_);
+    if (depth >= 3) return nullptr;
+    if (depth < rotationLayers_.size()) return rotationLayers_[depth];
+    auto* layer = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
+    if (!layer) return nullptr;
+    // Drawing on a clear layer leaves colours already multiplied by their alpha.
+    const auto premultiplied = SDL_ComposeCustomBlendMode(
+        SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD,
+        SDL_BLENDFACTOR_ONE, SDL_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_BLENDOPERATION_ADD);
+    if (SDL_SetTextureBlendMode(layer, premultiplied) != 0) SDL_SetTextureBlendMode(layer, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(layer, SDL_ScaleModeLinear);
+    rotationLayers_.push_back(layer);
+    return layer;
 }
 
 void UIRenderer::drawWrappedText(TTF_Font* font, const std::string& text, const SDL_Rect& area, const std::string& vPos, const std::string& hAlign, SDL_Color color, bool dropShadow) {
@@ -599,6 +648,8 @@ void UIRenderer::render(const AppConfig& config,
                         const std::string& newUpdateVersion,
                         const std::string& actionError)
 {
+    motion_ = Motion::Still;
+    animate_ = config.animations != 2;
     if (dimAlpha == 255) {
         SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
         SDL_RenderClear(renderer_);
@@ -606,6 +657,7 @@ void UIRenderer::render(const AppConfig& config,
         return;
     }
 
+    if (wsState != WsState::Connected || settingsUI_.isOpen()) needsMotion(Motion::Frames);
     if (settingsUI_.isOpen()) {
         settingsUI_.render(renderer_, fontTiny_, fontSmall_, fontNormal_, fontMedium_, fontLarge_,
                            wordmarkFont_ ? wordmarkFont_ : fontMedium_,
@@ -677,6 +729,10 @@ void UIRenderer::render(const AppConfig& config,
         if (ticks - it->second.lastSeen > 1000) it = artworkTransitions_.erase(it);
         else ++it;
     }
+    for (auto it = marquees_.begin(); it != marquees_.end();) {
+        if (ticks - it->second.lastSeen > 1000) it = marquees_.erase(it);
+        else ++it;
+    }
 
     // 2. Render Active Widgets
     for (const auto& btn : state.getButtons()) {
@@ -685,6 +741,12 @@ void UIRenderer::render(const AppConfig& config,
                          (focusRow_ >= btn.posY && focusRow_ < btn.posY + btn.height &&
                           focusCol_ >= btn.posX && focusCol_ < btn.posX + btn.width);
         renderWidgetTile(btn, rect, tileRadius, isFocused, state, config, batteryPct, isCharging);
+
+        // Press and slider feedback always moves smoothly; short timers need more than the idle rate.
+        if (btn.isPressed || btn.visualPressFraction > 0 || std::abs(btn.visualSliderLevel - btn.sliderLevel) > 0.001f) needsMotion(Motion::Smooth);
+        if (btn.countdownIsFinished || (btn.progressRate != 0 && btn.progressDurationMs > 0 && btn.progressDurationMs < 120000)) {
+            needsMotion(Motion::Frames);
+        }
     }
 
     // 3. Render Top Status Bar or Floating Controls
@@ -1012,6 +1074,7 @@ void UIRenderer::renderFloatingControls(const DeckState& state, int language) {
 
 void UIRenderer::renderWidgetTile(const DeckButton& btn, const SDL_Rect& rect, int radius, bool isFocused, const DeckState& state, const AppConfig& config, int batteryPct, bool isCharging) {
     if (renderWidgetTree(btn, rect, state, config, radius, isFocused)) return;
+    if (btn.iconTexture) artworkTexture(state, state.iconKey(btn), SDL_GetTicks64());
 
     SDL_Rect drawRect = rect;
     int drawRadius = radius;
@@ -1283,9 +1346,9 @@ void UIRenderer::renderMusicPlayerWidget(const DeckButton& btn, const SDL_Rect& 
         int titleCy  = artistStr.empty() ? (artistCy - 4) : (artistCy - 22);
 
         // Left-align at the start of the progress bar line (barX)
-        drawText(titleFont, titleStr, barX, titleCy, {255, 255, 255, 255}, false, barW, false, true);
+        drawScrollingText(titleFont, titleStr, barX, titleCy, {255, 255, 255, 255}, false, barW, false, true);
         if (!artistStr.empty()) {
-            drawText(subFont, artistStr, barX, artistCy, {203, 213, 225, 245}, false, barW, false, true);
+            drawScrollingText(subFont, artistStr, barX, artistCy, {203, 213, 225, 245}, false, barW, false, true);
         }
 
         if (btn.musicShowTimeline) {
@@ -1359,11 +1422,11 @@ void UIRenderer::renderMusicPlayerWidget(const DeckButton& btn, const SDL_Rect& 
 
         // Centered Title & Artist directly below cover
         int titleCy = coverY + coverSize + 8 + titleSkip / 2;
-        drawText(titleFont, titleStr, drawRect.x + drawRect.w / 2, titleCy, {255, 255, 255, 255}, true, drawRect.w - 32, false, false, true);
+        drawScrollingText(titleFont, titleStr, drawRect.x + drawRect.w / 2, titleCy, {255, 255, 255, 255}, true, drawRect.w - 32, false, false, true);
 
         if (!artistStr.empty()) {
             int artistCy = titleCy + titleSkip / 2 + 2 + TTF_FontLineSkip(subFont) / 2;
-            drawText(subFont, artistStr, drawRect.x + drawRect.w / 2, artistCy, {160, 172, 188, 245}, true, drawRect.w - 32, false, false, true);
+            drawScrollingText(subFont, artistStr, drawRect.x + drawRect.w / 2, artistCy, {160, 172, 188, 245}, true, drawRect.w - 32, false, false, true);
         }
 
         // Full-width bottom progress bar + elapsed/duration timestamps underneath (1:1 Macro Deck 3)
@@ -1416,10 +1479,10 @@ void UIRenderer::renderMusicPlayerWidget(const DeckButton& btn, const SDL_Rect& 
         TTF_Font* subFont = fontSmall_;
         int textY = curY + std::max(0, (bodyH - (TTF_FontLineSkip(titleFont) + TTF_FontLineSkip(subFont))) / 2);
 
-        drawText(titleFont, titleStr, infoX, textY, {255, 255, 255, 255}, false, infoW);
+        drawScrollingText(titleFont, titleStr, infoX, textY, {255, 255, 255, 255}, false, infoW);
         textY += TTF_FontLineSkip(titleFont) + 2;
         if (!artistStr.empty()) {
-            drawText(subFont, artistStr, infoX, textY, {160, 172, 188, 240}, false, infoW);
+            drawScrollingText(subFont, artistStr, infoX, textY, {160, 172, 188, 240}, false, infoW);
         }
 
         if (showTimeline) {
@@ -1443,7 +1506,8 @@ void UIRenderer::renderMusicPlayerWidget(const DeckButton& btn, const SDL_Rect& 
         int eqX = badgeCx - 6;
         int eqBottom = badgeCy + 6;
         if (btn.musicIsPlaying) {
-            float t = static_cast<float>(nowTicks) / 1000.0f;
+            if (animate_) needsMotion(Motion::Frames);
+            float t = animate_ ? static_cast<float>(nowTicks) / 1000.0f : 0.0f;
             int h1 = 5 + static_cast<int>(5.0f * (0.5f + 0.5f * std::sin(t * 7.0f)));
             int h2 = 7 + static_cast<int>(6.0f * (0.5f + 0.5f * std::sin(t * 9.5f + 1.2f)));
             int h3 = 4 + static_cast<int>(6.0f * (0.5f + 0.5f * std::sin(t * 6.2f + 2.5f)));
@@ -1470,11 +1534,7 @@ void UIRenderer::renderSliderWidget(const DeckButton& btn, const SDL_Rect& drawR
     float level = (btn.visualSliderLevel >= 0.0f) ? btn.visualSliderLevel : btn.sliderLevel;
     level = std::clamp(level, 0.0f, 1.0f);
 
-    std::string valStr = btn.sliderValueText;
-    if (valStr.empty()) {
-        int pct = static_cast<int>(std::round(level * 100.0f));
-        valStr = std::to_string(pct) + " %";
-    }
+    const std::string valStr = btn.sliderValueText.empty() ? sliderReadout(btn) : btn.sliderValueText;
 
     if (btn.sliderIsVertical) {
         // Macro Deck 3 vertical capsule slider (wide touch-friendly track + glowing fill + clean value label)
@@ -2042,7 +2102,7 @@ void UIRenderer::renderBatteryWidget(const DeckButton& btn, const SDL_Rect& draw
 
     const auto drawDeviceIcon = [&](const BatteryDeviceItem& dev, int x, int y, int size) {
         const auto& cacheKey = dev.resourceId;
-        if (auto* texture = state.getResourceTexture(cacheKey, nullptr, nullptr, SDL_GetTicks64())) {
+        if (auto* texture = artworkTexture(state, cacheKey, SDL_GetTicks64())) {
             const SDL_Rect icon{x - size / 2, y - size / 2, size, size};
             SDL_RenderCopy(renderer_, texture, nullptr, &icon);
         } else {

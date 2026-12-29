@@ -1,136 +1,232 @@
-#include "deck_state.hpp"
-#include <SDL2/SDL_image.h>
+#include "frame_source.hpp"
 #include <algorithm>
-#include <string_view>
+#include <array>
 
 namespace {
-unsigned byteAt(std::string_view bytes, size_t offset) {
-    return static_cast<unsigned char>(bytes[offset]);
-}
+constexpr int maxSide = 2048;
 
-int wordAt(std::string_view bytes, size_t offset) {
-    return byteAt(bytes, offset) | (byteAt(bytes, offset + 1) << 8);
-}
+class GifSource : public FrameSource {
+public:
+    explicit GifSource(std::string bytes) : bytes_(std::move(bytes)) {}
 
-size_t paletteBytes(unsigned flags) {
-    return (flags & 0x80) ? 3u << ((flags & 7) + 1) : 0;
-}
-
-bool skipSubBlocks(std::string_view bytes, size_t& offset) {
-    while (offset < bytes.size()) {
-        const size_t count = byteAt(bytes, offset++);
-        if (count == 0) return true;
-        if (count > bytes.size() - offset) return false;
-        offset += count;
+    bool open() {
+        if (bytes_.size() < 14 || (bytes_.compare(0, 6, "GIF89a") != 0 && bytes_.compare(0, 6, "GIF87a") != 0)) return false;
+        width = wordAt(6);
+        height = wordAt(8);
+        if (width < 1 || height < 1 || width > maxSide || height > maxSide) return false;
+        firstBlock_ = 13 + paletteBytes(byteAt(10));
+        loops = 1; // Files without a loop extension play once.
+        cursor_ = firstBlock_;
+        Image image;
+        while (nextImage(image)) ++frameCount;
+        rewind();
+        return frameCount > 0;
     }
-    return false;
-}
 
-using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)>;
-}
-
-bool DeckState::cacheAnimatedGif(const std::string& id, const std::string& bytes, SDL_Renderer* renderer) {
-    const std::string_view gif(bytes);
-    if (gif.size() < 14 || (gif.substr(0, 6) != "GIF89a" && gif.substr(0, 6) != "GIF87a")) return false;
-    const int width = wordAt(gif, 6);
-    const int height = wordAt(gif, 8);
-    if (width < 1 || height < 1 || width > 512 || height > 512) return false;
-    const size_t frameBytes = static_cast<size_t>(width) * height * 4;
-    const size_t headerEnd = 13 + paletteBytes(byteAt(gif, 10));
-    if (headerEnd >= gif.size()) return false;
-
-    Surface canvas(nullptr, SDL_FreeSurface);
-    Surface previous(nullptr, SDL_FreeSurface);
-    std::vector<ArtworkFrame> frames;
-    uint32_t loops = 1;
-    Uint64 endsAt = 0;
-    size_t control = 0;
-    size_t cursor = headerEnd;
-    Uint32 background = 0;
-    bool finished = false;
-    while (cursor < gif.size()) {
-        const size_t start = cursor;
-        const unsigned marker = byteAt(gif, cursor++);
-        if (marker == 0x3b) {
-            finished = true;
-            break;
-        }
-        if (marker == 0x21) {
-            if (cursor == gif.size()) return false;
-            const auto label = byteAt(gif, cursor++);
-            if (!skipSubBlocks(gif, cursor)) return false;
-            if (label == 0xf9 && cursor - start == 8 && byteAt(gif, start + 2) == 4) control = start;
-            if (label == 0xff && cursor - start >= 19 &&
-                (gif.substr(start + 3, 11) == "NETSCAPE2.0" || gif.substr(start + 3, 11) == "ANIMEXTS1.0") &&
-                byteAt(gif, start + 14) == 3 && byteAt(gif, start + 15) == 1) {
-                const auto count = wordAt(gif, start + 16);
-                loops = count == 0 ? 0 : count + 1;
-            }
-            continue;
-        }
-        if (marker != 0x2c || gif.size() - start < 11) return false;
-        SDL_Rect frameRect{wordAt(gif, start + 1), wordAt(gif, start + 3),
-                           wordAt(gif, start + 5), wordAt(gif, start + 7)};
-        if (frameRect.w < 1 || frameRect.h < 1 || frameRect.x + frameRect.w > width ||
-            frameRect.y + frameRect.h > height) return false;
-        cursor = start + 10 + paletteBytes(byteAt(gif, start + 9));
-        if (cursor >= gif.size()) return false;
-        ++cursor; // LZW code size
-        if (!skipSubBlocks(gif, cursor)) return false;
-        if (frames.size() >= 90 || frameBytes * (frames.size() + 1) > 3 * 1024 * 1024) return false;
-
-        const unsigned controlFlags = control ? byteAt(gif, control + 3) : 0;
-        const bool transparent = (controlFlags & 1) != 0;
-        const int disposal = (controlFlags >> 2) & 7;
-        if (!canvas) {
-            canvas.reset(SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_RGBA32));
-            if (!canvas) return false;
-            SDL_SetSurfaceBlendMode(canvas.get(), SDL_BLENDMODE_NONE);
-            const auto color = 13 + byteAt(gif, 11) * 3;
-            if (!transparent && color + 2 < headerEnd) {
-                background = SDL_MapRGBA(canvas->format, byteAt(gif, color),
-                                         byteAt(gif, color + 1), byteAt(gif, color + 2), 255);
-            }
-            SDL_FillRect(canvas.get(), nullptr, background);
-        }
-        if (disposal == 3) {
-            if (!previous) previous.reset(SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_RGBA32));
-            if (!previous) return false;
-            SDL_SetSurfaceBlendMode(previous.get(), SDL_BLENDMODE_NONE);
-            if (SDL_BlitSurface(canvas.get(), nullptr, previous.get(), nullptr) != 0) return false;
-        }
-
-        // Let SDL_image decode each image's palette, transparency, interlacing and LZW data.
-        std::string image(gif.substr(0, headerEnd));
-        for (int i = 0; i < 2; ++i) {
-            image[6 + i] = static_cast<char>((frameRect.w >> (8 * i)) & 255);
-            image[8 + i] = static_cast<char>((frameRect.h >> (8 * i)) & 255);
-        }
-        if (control) image.append(gif.substr(control, 8));
-        const auto descriptor = image.size();
-        image.append(gif.substr(start, cursor - start));
-        std::fill_n(image.begin() + descriptor + 1, 4, '\0');
-        image.push_back(';');
-        auto* stream = SDL_RWFromConstMem(image.data(), static_cast<int>(image.size()));
-        if (!stream) return false;
-        Surface surface(IMG_LoadGIF_RW(stream), SDL_FreeSurface);
-        SDL_RWclose(stream);
-        if (!surface || surface->w != frameRect.w || surface->h != frameRect.h) return false;
-        SDL_Rect dest = frameRect;
-        if (SDL_BlitSurface(surface.get(), nullptr, canvas.get(), &dest) != 0) return false;
-
-        std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture(
-            SDL_CreateTextureFromSurface(renderer, canvas.get()), SDL_DestroyTexture);
-        if (!texture) return false;
-        SDL_SetTextureBlendMode(texture.get(), SDL_BLENDMODE_BLEND);
-        const int delay = control ? wordAt(gif, control + 4) * 10 : 0;
-        endsAt += delay <= 10 ? 100 : delay;
-        frames.push_back({std::move(texture), endsAt});
-        if (disposal == 2) SDL_FillRect(canvas.get(), &frameRect, transparent ? 0 : background);
-        if (disposal == 3 && SDL_BlitSurface(previous.get(), nullptr, canvas.get(), nullptr) != 0) return false;
-        control = 0;
+    void rewind() override {
+        cursor_ = firstBlock_;
+        disposal_ = 0;
+        canvas_.assign(static_cast<size_t>(width) * height * 4, 0);
     }
-    if (!finished || frames.size() < 2) return false;
-    auto* first = frames.front().texture.get();
-    return cacheResource(id, first, width, height, 0, std::move(frames), loops);
+
+    bool next(AnimationFrame& out) override {
+        Image image;
+        if (!nextImage(image)) return false;
+
+        // The previous frame decides what this one is drawn on.
+        if (disposal_ == 2) {
+            for (int y = drawn_.y; y < std::min(height, drawn_.y + drawn_.h); ++y) {
+                const int left = std::min(width, drawn_.x);
+                const int right = std::min(width, drawn_.x + drawn_.w);
+                std::fill(canvas_.begin() + offsetOf(left, y), canvas_.begin() + offsetOf(right, y), 0);
+            }
+        } else if (disposal_ == 3) {
+            canvas_ = saved_;
+        }
+        if (image.disposal == 3) saved_ = canvas_;
+        disposal_ = image.disposal;
+        drawn_ = image.area;
+
+        drawPixels(image);
+        out.rgba = canvas_;
+        out.delayMs = image.delayMs <= 10 ? 100 : image.delayMs;
+        return true;
+    }
+
+private:
+    struct Area { int x = 0, y = 0, w = 0, h = 0; };
+    struct Image {
+        Area area;
+        size_t palette = 0;
+        int colors = 0;
+        size_t data = 0;
+        bool interlaced = false;
+        int transparent = -1;
+        int disposal = 0;
+        int delayMs = 0;
+    };
+
+    unsigned byteAt(size_t offset) const { return static_cast<unsigned char>(bytes_[offset]); }
+    int wordAt(size_t offset) const { return static_cast<int>(byteAt(offset) | (byteAt(offset + 1) << 8)); }
+    static size_t paletteBytes(unsigned flags) { return (flags & 0x80) ? size_t{3} << ((flags & 7) + 1) : 0; }
+    size_t offsetOf(int x, int y) const { return (static_cast<size_t>(y) * width + x) * 4; }
+
+    bool skipSubBlocks(size_t& offset) const {
+        while (offset < bytes_.size()) {
+            const size_t count = byteAt(offset++);
+            if (count == 0) return true;
+            if (count > bytes_.size() - offset) return false;
+            offset += count;
+        }
+        return false;
+    }
+
+    // Moves past the next complete image and describes it.
+    bool nextImage(Image& image) {
+        image = {};
+        while (cursor_ < bytes_.size()) {
+            const size_t start = cursor_;
+            const unsigned marker = byteAt(cursor_++);
+            if (marker == 0x21) {
+                if (cursor_ >= bytes_.size()) break;
+                const unsigned label = byteAt(cursor_++);
+                if (!skipSubBlocks(cursor_)) break;
+                if (label == 0xf9 && cursor_ - start == 8 && byteAt(start + 2) == 4) {
+                    const unsigned flags = byteAt(start + 3);
+                    image.disposal = (flags >> 2) & 7;
+                    image.delayMs = wordAt(start + 4) * 10;
+                    image.transparent = (flags & 1) ? static_cast<int>(byteAt(start + 6)) : -1;
+                } else if (label == 0xff && cursor_ - start >= 19 &&
+                           (bytes_.compare(start + 3, 11, "NETSCAPE2.0") == 0 || bytes_.compare(start + 3, 11, "ANIMEXTS1.0") == 0) &&
+                           byteAt(start + 14) == 3 && byteAt(start + 15) == 1) {
+                    const int count = wordAt(start + 16);
+                    loops = count == 0 ? 0 : count + 1;
+                }
+                continue;
+            }
+            if (marker != 0x2c || bytes_.size() - start < 11) break;
+            image.area = {wordAt(start + 1), wordAt(start + 3), wordAt(start + 5), wordAt(start + 7)};
+            const unsigned flags = byteAt(start + 9);
+            const size_t local = paletteBytes(flags);
+            image.palette = local ? start + 10 : 13;
+            image.colors = static_cast<int>((local ? local : firstBlock_ - 13) / 3);
+            image.interlaced = (flags & 0x40) != 0;
+            image.data = start + 10 + local;
+            cursor_ = image.data + 1; // After the LZW code size.
+            if (cursor_ >= bytes_.size() || !skipSubBlocks(cursor_)) break;
+            return true;
+        }
+        cursor_ = bytes_.size();
+        return false;
+    }
+
+    // Draws one LZW-compressed image on the canvas. Damaged data ends the image early, as in browsers.
+    void drawPixels(const Image& image) {
+        const int minBits = static_cast<int>(byteAt(image.data));
+        if (minBits < 1 || minBits > 11) return;
+        const int clearCode = 1 << minBits;
+        const int endCode = clearCode + 1;
+        int bits = minBits + 1;
+        int available = clearCode + 2;
+        int previous = -1;
+        uint8_t first = 0;
+
+        size_t block = image.data + 1;
+        size_t left = 0;
+        uint32_t pending = 0;
+        int pendingBits = 0;
+
+        const Area& area = image.area;
+        const size_t total = static_cast<size_t>(area.w) * area.h;
+        size_t done = 0;
+        int column = 0;
+        int row = 0;
+        int pass = image.interlaced ? 0 : -1;
+        const auto put = [&](uint8_t index) {
+            if (done >= total) return;
+            const int x = area.x + column;
+            const int y = area.y + row;
+            if (index != image.transparent && index < image.colors && x < width && y < height) {
+                const size_t color = image.palette + index * size_t{3};
+                auto* pixel = &canvas_[offsetOf(x, y)];
+                for (int i = 0; i < 3; ++i) pixel[i] = static_cast<uint8_t>(bytes_[color + i]);
+                pixel[3] = 255;
+            }
+            ++done;
+            if (++column < area.w) return;
+            column = 0;
+            if (pass < 0) {
+                ++row;
+                return;
+            }
+            static constexpr int starts[] = {0, 4, 2, 1};
+            static constexpr int steps[] = {8, 8, 4, 2};
+            row += steps[pass];
+            while (row >= area.h && pass < 3) row = starts[++pass];
+        };
+
+        while (done < total) {
+            while (pendingBits < bits) {
+                if (left == 0) {
+                    left = byteAt(block++);
+                    if (left == 0) return;
+                }
+                pending |= byteAt(block++) << pendingBits;
+                pendingBits += 8;
+                --left;
+            }
+            const int code = static_cast<int>(pending & ((1u << bits) - 1));
+            pending >>= bits;
+            pendingBits -= bits;
+
+            if (code == endCode) return;
+            if (code == clearCode) {
+                bits = minBits + 1;
+                available = clearCode + 2;
+                previous = -1;
+                continue;
+            }
+            if (code > available || (code == available && previous < 0) || (previous < 0 && code >= clearCode)) return;
+
+            size_t depth = 0;
+            int walk = code;
+            if (code == available) {
+                stack_[depth++] = first;
+                walk = previous;
+            }
+            while (walk >= clearCode) {
+                stack_[depth++] = suffix_[walk];
+                walk = prefix_[walk];
+            }
+            first = static_cast<uint8_t>(walk);
+            put(first);
+            while (depth > 0) put(stack_[--depth]);
+
+            if (previous >= 0 && available < 4096) {
+                prefix_[available] = static_cast<uint16_t>(previous);
+                suffix_[available] = first;
+                ++available;
+                if (available == (1 << bits) && bits < 12) ++bits;
+            }
+            previous = code;
+        }
+    }
+
+    const std::string bytes_;
+    size_t firstBlock_ = 0;
+    size_t cursor_ = 0;
+    int disposal_ = 0;
+    Area drawn_;
+    std::vector<uint8_t> canvas_;
+    std::vector<uint8_t> saved_;
+    std::array<uint16_t, 4096> prefix_{};
+    std::array<uint8_t, 4096> suffix_{};
+    std::array<uint8_t, 4097> stack_{};
+};
+}
+
+std::unique_ptr<FrameSource> openGif(std::string bytes) {
+    auto source = std::make_unique<GifSource>(std::move(bytes));
+    if (!source->open()) return nullptr;
+    return source;
 }

@@ -6,6 +6,7 @@
 #include "config.hpp"
 #include "ws_client.hpp"
 #include "deck_state.hpp"
+#include "home_shortcut.hpp"
 
 enum class SettingsTab : int {
     Connection = 0,
@@ -29,11 +30,13 @@ enum class SettingsEvent {
     GridSettingsChanged,
     ConnectRequested,
     ResetSessionRequested,
+    MoveSessionRequested,
     AutoDiscoverRequested,
     ReloadDeckRequested,
     FolderChanged,
     ProfileChanged,
-    CheckUpdateRequested
+    CheckUpdateRequested,
+    HomeShortcutRequested
 };
 
 class SettingsUI {
@@ -72,6 +75,9 @@ public:
     std::string getPairingCode() const { return config_.pairing_code; }
 
     void setUpdateStatus(const std::string& msg) { updateStatusMsg_ = msg; }
+    void setHomeShortcutStatus(const HomeShortcut::Status& status) { shortcutStatus_ = status; }
+    // True while the entered address differs from the one the saved pairing belongs to.
+    void setSessionMovable(bool movable) { sessionMovable_ = movable; }
 
 private:
     struct RowControlRects {
@@ -93,6 +99,10 @@ private:
     void drawText(SDL_Renderer* r, TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center = false, int maxWidth = 0, bool rightAlign = false);
 
     bool isOpen_ = false;
+    bool sessionMovable_ = false;
+    Uint32 forgetConfirmUntil_ = 0; // 0 = not waiting for a second press
+    Uint32 shortcutConfirmUntil_ = 0;
+    HomeShortcut::Status shortcutStatus_;
     int activeTab_ = 0;
     int focusedRow_ = 0;
     ActiveField activeField_ = ActiveField::PairingCode;

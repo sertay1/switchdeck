@@ -39,6 +39,7 @@ static std::optional<std::array<int, 3>> parseReleaseVersion(const std::string& 
 static size_t writeCallback(void* contents, size_t size, size_t nmemb, void* userp) {
     size_t total = size * nmemb;
     auto* str = static_cast<std::string*>(userp);
+    if (str->size() + total > 2 * 1024 * 1024) return 0; // Aborts the transfer.
     str->append(static_cast<char*>(contents), total);
     return total;
 }
@@ -115,7 +116,7 @@ void AppUpdater::requestCheck(const std::string& currentVersion) {
         headers = curl_slist_append(headers, "User-Agent: SwitchDeck-App");
         headers = curl_slist_append(headers, "Accept: application/vnd.github.v3+json");
 
-        curl_easy_setopt(curl, CURLOPT_URL, "https://api.github.com/repos/SertAy/SwitchDeck/releases/latest");
+        curl_easy_setopt(curl, CURLOPT_URL, "https://api.github.com/repos/sertay1/switchdeck/releases/latest");
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
@@ -172,14 +173,9 @@ void AppUpdater::requestCheck(const std::string& currentVersion) {
         }
 
         // Fetch latest contact QR from GitHub repository and keep sdmc:/switch/SwitchDeck/contact_qr.png in sync
-        const char* qrUrls[] = {
-            "https://raw.githubusercontent.com/SertAy/SwitchDeck/main/contact_qr.png",
-            "https://raw.githubusercontent.com/SertAy/SwitchDeck/main/SD_Karta_Atilacak/switch/SwitchDeck/contact_qr.png"
-        };
-        for (const char* qUrl : qrUrls) {
-            if (s_stop) break;
-            CURL* qCurl = curl_easy_init();
-            if (!qCurl) continue;
+        const char* qUrl = "https://raw.githubusercontent.com/sertay1/switchdeck/main/romfs/contact_qr.png";
+        CURL* qCurl = s_stop ? nullptr : curl_easy_init();
+        if (qCurl) {
             std::string qBuf;
             struct curl_slist* qHeaders = nullptr;
             qHeaders = curl_slist_append(qHeaders, "User-Agent: SwitchDeck-App");
@@ -219,7 +215,6 @@ void AppUpdater::requestCheck(const std::string& currentVersion) {
                             s_hasNewQr = true;
                         }
                     }
-                    break;
                 }
             }
         }

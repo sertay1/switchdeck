@@ -5,6 +5,8 @@
 #include <memory>
 #include <SDL2/SDL.h>
 #include <json.hpp>
+#include "slider_value.hpp"
+#include "animation_player.hpp"
 
 // Null-safe JSON helper functions (nlohmann::json::value throws type_error.302 when a key exists with value null)
 inline std::string jsonStr(const nlohmann::json& j, const char* key, const std::string& def = "") {
@@ -185,7 +187,9 @@ struct DeckButton {
     float sliderLevel = 0.0f; // 0.0 .. 1.0
     double sliderMin = 0.0;
     double sliderMax = 100.0;
-    double sliderStep = 1.0;
+    double sliderStep = 1.0;       // In the slider's own units
+    double sliderLevelStep = 0.0;  // As a fraction of the range, from the live widget
+    bool sliderLevelFromTree = false;
     Uint32 lastLocalSlideTick = 0;
     bool hasProgressBar = false;
     bool hasShortPressFlow = false;
@@ -282,7 +286,7 @@ struct DeckButton {
 
     void updateAnimations(Uint64 nowTicks, float deltaSec);
 
-    SDL_Texture* iconTexture = nullptr;
+    SDL_Texture* iconTexture = nullptr; // Borrowed from the image cache.
     SDL_Texture* labelTexture = nullptr;
     int iconWidth = 0;
     int iconHeight = 0;
@@ -296,6 +300,12 @@ struct DeckButton {
     std::string countdownReadout(Uint64 nowTicks) const;
     static std::string formatDurationMs(double ms, bool roundUp = false);
 };
+
+inline std::string sliderReadout(const DeckButton& button) {
+    if (sliderShowsPercent(button.sliderMin, button.sliderMax)) return std::to_string(sliderPercent(button.sliderLevel)) + "%";
+    if (!button.sliderValueText.empty()) return button.sliderValueText;
+    return sliderTextForLevel(button.sliderLevel, button.sliderMin, button.sliderMax, button.sliderStep, {});
+}
 
 struct DeckFolder {
     std::string id;
@@ -357,13 +367,18 @@ public:
     void registerWidgetSession(const std::string& widgetId, const std::string& sessionId);
     void handleUiSessionTreeUpdated(const std::string& sessionId, int revision, const nlohmann::json& tree);
     bool handleUiSessionPatched(const std::string& sessionId, const nlohmann::json& patch);
-    void setWidgetImageBytes(const std::string& widgetId, const std::string& resourceId, const std::string& rawBytes, SDL_Renderer* renderer);
+    enum class ImageResult { Ready, Unreadable, NoRoom };
+    ImageResult setWidgetImageBytes(const std::string& resourceId, const std::string& rawBytes, SDL_Renderer* renderer);
     std::vector<std::pair<std::string, std::string>> getPendingResourceRequests() const;
+    // With a time, an animated image also moves on to the frame for that moment.
     SDL_Texture* getResourceTexture(const std::string& resourceId, int* outW = nullptr, int* outH = nullptr, Uint64 now = 0) const;
+    bool isAnimating(const std::string& resourceId) const;
+    // Cache key of the image that a button's iconTexture shows.
+    std::string iconKey(const DeckButton& btn) const;
 
     // Folder & Page Navigation
     void setPreferredInitialFolder(const std::string& folderId) { preferredInitialFolderId_ = folderId; }
-    bool openFolder(const std::string& folderId, SDL_Renderer* renderer);
+    bool openFolder(const std::string& folderId, SDL_Renderer* renderer, bool rememberCurrent = true);
     bool goParentFolder(SDL_Renderer* renderer);
     bool goBackFolder(SDL_Renderer* renderer);
     bool goHomeFolder(SDL_Renderer* renderer);
@@ -411,14 +426,9 @@ private:
     void bindResourceIcon(DeckButton& btn);
     void bindButtonIcon(DeckButton& btn, SDL_Renderer* renderer);
     void removeCachedResource(const std::string& key);
-    struct ArtworkFrame {
-        std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)> texture;
-        Uint64 endsAt;
-    };
-    bool cacheResource(const std::string& key, SDL_Texture* texture, int width, int height, size_t hash = 0,
-                       std::vector<ArtworkFrame> frames = {}, uint32_t loops = 0);
-    bool cacheAnimatedWebP(const std::string& id, const std::string& bytes, SDL_Renderer* renderer);
-    bool cacheAnimatedGif(const std::string& id, const std::string& bytes, SDL_Renderer* renderer);
+    static std::string inlineIconKey(const DeckButton& btn);
+    bool makeRoom(size_t bytes);
+    ImageResult cacheImage(const std::string& key, const std::string& bytes, size_t hash, SDL_Renderer* renderer);
 
     int rows_ = 3;
     int cols_ = 6;
@@ -450,10 +460,9 @@ private:
         size_t contentHash = 0;
         size_t bytes = 0;
         uint64_t insertionOrder = 0;
-        std::vector<ArtworkFrame> frames;
-        Uint64 animationStart = 0;
-        uint32_t loops = 0;
+        std::unique_ptr<AnimationPlayer::Clip> clip; // Only for animated images.
     };
+    AnimationPlayer animationPlayer_;
     std::map<std::string, CachedResource> resourceCache_;
     size_t resourceCacheBytes_ = 0;
     uint64_t nextResourceOrder_ = 0;

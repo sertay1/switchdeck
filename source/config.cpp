@@ -8,6 +8,11 @@
 #include <random>
 #include <ctime>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
 
 #ifdef __SWITCH__
 #include <switch.h>
@@ -87,6 +92,7 @@ AppConfig ConfigManager::load() {
         else if (key == "language") config.language = parseIntSafe(val, 0, 0, 1);
         else if (key == "theme") config.theme = parseIntSafe(val, 0, 0, 2);
         else if (key == "show_empty_cells") config.show_empty_cells = parseIntSafe(val, -1, -1, 1);
+        else if (key == "animations") config.animations = parseIntSafe(val, 0, 0, 2);
         else if (key == "show_status_bar") config.show_status_bar = (val == "true" || val == "1");
 
         // Pages, Folders & Touch Gestures
@@ -115,7 +121,61 @@ AppConfig ConfigManager::load() {
     return config;
 }
 
+namespace {
+std::mutex fileMutex; // Taken before pendingMutex, so an older snapshot can never replace a newer file.
+std::mutex pendingMutex;
+std::condition_variable pendingChanged;
+std::optional<AppConfig> pendingConfig;
+bool stopWriter = false;
+std::thread writer;
+}
+
 void ConfigManager::save(const AppConfig& config) {
+    std::lock_guard<std::mutex> file(fileMutex);
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex);
+        pendingConfig.reset();
+    }
+    write(config);
+}
+
+void ConfigManager::saveLater(const AppConfig& config) {
+    std::lock_guard<std::mutex> lock(pendingMutex);
+    pendingConfig = config;
+    if (!writer.joinable()) {
+        stopWriter = false;
+        writer = std::thread([]() {
+            while (true) {
+                {
+                    std::unique_lock<std::mutex> lock(pendingMutex);
+                    pendingChanged.wait(lock, []() { return stopWriter || pendingConfig; });
+                    // Collect bursts such as holding a stepper button into one write.
+                    pendingChanged.wait_for(lock, std::chrono::milliseconds(400), []() { return stopWriter; });
+                }
+                std::lock_guard<std::mutex> file(fileMutex);
+                std::optional<AppConfig> next;
+                {
+                    std::lock_guard<std::mutex> lock(pendingMutex);
+                    next.swap(pendingConfig);
+                    if (!next && stopWriter) return;
+                }
+                if (next) write(*next);
+            }
+        });
+    }
+    pendingChanged.notify_all();
+}
+
+void ConfigManager::flush() {
+    {
+        std::lock_guard<std::mutex> lock(pendingMutex);
+        stopWriter = true;
+    }
+    pendingChanged.notify_all();
+    if (writer.joinable()) writer.join();
+}
+
+void ConfigManager::write(const AppConfig& config) {
     const std::string path = getConfigPath();
     std::ostringstream file;
     file << "# SwitchDeck Configuration File\n";
@@ -140,6 +200,7 @@ void ConfigManager::save(const AppConfig& config) {
     file << "spacing_override=" << config.spacing_override << "\n";
     file << "radius_override=" << config.radius_override << "\n";
     file << "show_empty_cells=" << config.show_empty_cells << "\n";
+    file << "animations=" << config.animations << "\n";
     file << "show_status_bar=" << (config.show_status_bar ? "true" : "false") << "\n";
 
     file << "\n# Pages, Folders & Touch Gestures\n";

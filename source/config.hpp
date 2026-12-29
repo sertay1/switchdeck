@@ -5,7 +5,7 @@ enum class IdleScreenMode { Dim = 0, OledBlack = 1, Sleep = 2 };
 
 struct AppConfig {
     // Connection & Authentication
-    std::string host = "192.168.1.43";
+    std::string host = "192.168.1.100";
     int port = 8193;
     std::string device_name = "SwitchDeck";
     std::string pairing_code = "";
@@ -26,6 +26,7 @@ struct AppConfig {
     int spacing_override = -1;      // -1 = Otomatik (PC), 0..40 px
     int radius_override = -1;       // -1 = Otomatik (PC), 0..60 px
     int show_empty_cells = -1;      // -1 = Otomatik (PC), 0 = Gizle, 1 = Goster
+    int animations = 0;             // 0 = Akici (60 FPS), 1 = Dengeli (30 FPS), 2 = Azaltilmis
     bool show_status_bar = true;    // Top status bar with Brand, Folder, Connection, Ping & Battery
 
     // Pages, Folders & Touch Gestures
@@ -58,7 +59,12 @@ class ConfigManager {
 public:
     static AppConfig load();
     static void save(const AppConfig& config);
+    // Saves from a background thread shortly after the last change, so the UI never waits for the SD card.
+    static void saveLater(const AppConfig& config);
+    // Writes anything still pending and stops the background thread.
+    static void flush();
 private:
+    static void write(const AppConfig& config);
     static std::string getConfigPath();
     static std::string generateClientId();
 };

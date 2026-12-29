@@ -1,0 +1,15 @@
+# Build output
+/build/
+/romfs/forwarder/
+*.elf
+*.nro
+*.nacp
+*.nso
+*.map
+/widget-tests*
+/shortcut-dump*
+
+# Local release packages and settings (config.ini can hold pairing secrets)
+/Release/
+/SD_Karta_Atilacak/
+/config.ini*

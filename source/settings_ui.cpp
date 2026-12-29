@@ -43,15 +43,17 @@ void SettingsUI::open() {
 
 void SettingsUI::close() {
     isOpen_ = false;
+    forgetConfirmUntil_ = 0;
+    shortcutConfirmUntil_ = 0;
 }
 
 int SettingsUI::getRowCountForTab(int tab) const {
     switch (tab) {
         case 0: return 7; // Baglanti & Sunucu
-        case 1: return 5; // Gorunum & Tema (Dil, Tema, Bos Hucreler, Ust Cubuk, Sifirla)
+        case 1: return 6; // Gorunum & Tema (Dil, Tema, Bos Hucreler, Ust Cubuk, Animasyonlar, Sifirla)
         case 2: return 7; // Sayfa & Dokunma (Aktif Profil + 6 Sayfa Ayari)
         case 3: return 5; // Guc, Pil & Ekran
-        case 4: return 2; // Guncelleme
+        case 4: return 3; // Guncelleme (Surum, Denetle, Ana menu kisayolu)
         case 5: return 1; // Hakkinda
         default: return 0;
     }
@@ -278,6 +280,8 @@ void SettingsUI::render(SDL_Renderer* renderer,
     // 4. Right Content Area (290..1280, 68..720)
     currentRowRects_.clear();
     bool hasToken = !config_.access_token.empty() || !config_.refresh_cookie.empty();
+    if (sessionMovable_ || SDL_TICKS_PASSED(SDL_GetTicks(), forgetConfirmUntil_)) forgetConfirmUntil_ = 0;
+    const bool confirmForget = forgetConfirmUntil_ != 0;
 
     if (activeTab_ == static_cast<int>(SettingsTab::Connection)) {
         // Tab 0: Connection & Server Discovery
@@ -296,7 +300,7 @@ void SettingsUI::render(SDL_Renderer* renderer,
             discSub = isDiscovering ? discoveryStatus : (discoveryStatus.empty() ? "Yerel Wi-Fi ağındaki Macro Deck 3 sunucusunu otomatik bulur" : discoveryStatus);
         }
         ConnRowInfo rows[7] = {
-            {isEn ? "Computer IP Address" : "Bilgisayar IP Adresi", isEn ? "Local IP of computer running Macro Deck 3 (e.g. 192.168.1.43)" : "Macro Deck 3 çalışan bilgisayarın yerel IP adresi (Örn: 192.168.1.43)"},
+            {isEn ? "Computer IP Address" : "Bilgisayar IP Adresi", isEn ? "Local IP of computer running Macro Deck 3 (e.g. 192.168.1.100)" : "Macro Deck 3 çalışan bilgisayarın yerel IP adresi (Örn: 192.168.1.100)"},
             {isEn ? "Server Port" : "Sunucu Portu", isEn ? "Macro Deck 3 default: 8193 (change with + / - or tap)" : "Macro Deck 3 varsayılan: 8193 (+ / - ile değiştirin veya dokunun)"},
             {isEn ? "6-Digit Pairing Code" : "6 Haneli Eşleme Kodu", hasToken ? (isEn ? "Saved session ready! Enter code for new pairing" : "Kayıtlı oturum hazır! Yeni eşleme için kod girin") : (isEn ? "Code from PC -> Macro Deck -> Devices -> Add Device" : "PC -> Macro Deck -> Cihazlar -> Cihaz Ekle ekranındaki kod")},
             {isEn ? "Find Macro Deck on the Network" : "Ağda Macro Deck’i Bul", discSub},
@@ -304,6 +308,11 @@ void SettingsUI::render(SDL_Renderer* renderer,
             {isEn ? "Auto Reconnect" : "Otomatik Yeniden Bağlan", isEn ? "Try again automatically when the connection drops" : "Bağlantı koparsa kendiliğinden yeniden dener"},
             {isEn ? "Forget Pairing" : "Eşleştirmeyi Unut", isEn ? "A new code is required to connect again" : "Tekrar bağlanmak için bilgisayardan yeni kod al"}
         };
+        if (sessionMovable_) {
+            rows[6] = {isEn ? "Keep Pairing at New Address" : "Eşleştirmeyi Yeni Adrese Taşı",
+                       isEn ? "Only if this address is the same computer. No new code needed"
+                            : "Yalnızca bu adres aynı bilgisayarsa. Yeni kod gerekmez"};
+        }
 
         for (int r = 0; r < 7; ++r) {
             RowControlRects rc;
@@ -355,7 +364,12 @@ void SettingsUI::render(SDL_Renderer* renderer,
             } else if (r == 6) {
                 // Reset Auth button
                 rc.btnAction = {rc.cardRect.x + rc.cardRect.w - 246, rc.cardRect.y + 14, 230, 46};
-                drawPillButton(renderer, fontNormal, isEn ? "Forget Pairing" : "Eşleştirmeyi Unut", rc.btnAction, {153, 27, 27, 255}, {255, 255, 255, 255});
+                const char* label = sessionMovable_ ? (isEn ? "Same Computer" : "Aynı Bilgisayar")
+                    : confirmForget ? (isEn ? "Press Again" : "Emin misin? Bas")
+                    : (isEn ? "Forget Pairing" : "Eşleştirmeyi Unut");
+                const SDL_Color color = sessionMovable_ ? SDL_Color{37, 99, 235, 255}
+                    : confirmForget ? SDL_Color{220, 38, 38, 255} : SDL_Color{153, 27, 27, 255};
+                drawPillButton(renderer, fontNormal, label, rc.btnAction, color, {255, 255, 255, 255}, confirmForget);
             }
 
             currentRowRects_.push_back(rc);
@@ -365,24 +379,26 @@ void SettingsUI::render(SDL_Renderer* renderer,
         // Tab 1: Appearance & Display Styling
         int startY = 88;
         int rowH = 84;
-        int gap = 14;
+        int gap = 12;
 
-        const char* titles[5] = {
+        const char* titles[6] = {
             isEn ? "Interface Language" : "Uygulama Dili",
             isEn ? "Application Theme" : "Uygulama Teması",
             isEn ? "Empty Grid Cells" : "Boş Izgara Hücreleri",
             isEn ? "Top Status Bar" : "Üst Durum Çubuğu",
+            isEn ? "Animations" : "Animasyonlar",
             isEn ? "Reset to Defaults" : "Varsayılana Döndür"
         };
-        const char* subs[5] = {
+        const char* subs[6] = {
             isEn ? "Language of SwitchDeck menus and buttons" : "SwitchDeck menülerinin ve düğmelerinin dili",
             isEn ? "Dark (Macro Deck 3), Light, or OLED pure black deep contrast" : "Koyu (Macro Deck 3), Açık veya OLED derin siyah teması",
             isEn ? "Show or hide unassigned empty grid button frames" : "Atanmamış boş ızgara kutularını ekranda göster veya gizle",
             isEn ? "Show top status bar or switch to full-screen deck mode" : "Üst bilgi çubuğunu açık tut veya tam ekran deck görünümüne geç",
+            isEn ? "Smooth 60 FPS, battery-friendly 30 FPS, or still images" : "Akıcı 60 FPS, pil dostu 30 FPS veya hareketsiz görüntü",
             isEn ? "Reset theme and interface preferences to default values" : "Tema ve arayüz görünüm ayarlarını varsayılana sıfırlar"
         };
 
-        for (int r = 0; r < 5; ++r) {
+        for (int r = 0; r < 6; ++r) {
             RowControlRects rc;
             rc.rowIndex = r;
             rc.cardRect = {316, startY + r * (rowH + gap), 936, rowH};
@@ -409,6 +425,10 @@ void SettingsUI::render(SDL_Renderer* renderer,
             } else if (r == 3) {
                 drawToggleControl(renderer, fontNormal, rc.cardRect, config_.show_status_bar, isEn ? "SHOW" : "GÖSTER", isEn ? "HIDE" : "GİZLE", rc.btnAction);
             } else if (r == 4) {
+                static const char* const names[3][2] = {{"Akıcı", "Smooth"}, {"Dengeli", "Balanced"}, {"Azaltılmış", "Reduced"}};
+                drawStepperControl(renderer, fontNormal, fontSmall, fontMedium, rc.cardRect, names[config_.animations][isEn],
+                                   rc.btnMinus, rc.btnPlus, isLight, isOled);
+            } else if (r == 5) {
                 rc.btnAction = {rc.cardRect.x + rc.cardRect.w - 186 - 16, rc.cardRect.y + (rc.cardRect.h - 48) / 2, 186, 48};
                 drawPillButton(renderer, fontNormal, isEn ? "Reset" : "Sıfırla", rc.btnAction, {220, 38, 38, 255}, {255, 255, 255, 255});
             }
@@ -580,6 +600,46 @@ void SettingsUI::render(SDL_Renderer* renderer,
             currentRowRects_.push_back(rc);
         }
 
+        // HOME Menu shortcut
+        if (SDL_TICKS_PASSED(SDL_GetTicks(), shortcutConfirmUntil_)) shortcutConfirmUntil_ = 0;
+        const bool confirmShortcut = shortcutConfirmUntil_ != 0;
+        const bool addingShortcut = shortcutStatus_.state == HomeShortcut::State::Working;
+        std::string shortcutText = isEn ? "Start SwitchDeck directly from the HOME Menu." : "SwitchDeck'i doğrudan ana menüden başlat.";
+        std::string shortcutNote = isEn ? "Needs signature patches (sigpatches) on your CFW." : "CFW'de imza yamaları (sigpatches) gerekir.";
+        if (confirmShortcut) {
+            shortcutText = isEn ? "This installs an unofficial title on the console." : "Konsola resmî olmayan bir başlık kurulacak.";
+            shortcutNote = isEn ? "Going online with Nintendo may get it banned." : "Nintendo'ya çevrimiçi bağlanırsan ban riski var.";
+        } else if (addingShortcut) {
+            shortcutText = isEn ? "Adding the shortcut. This can take a while..." : "Kısayol ekleniyor. Biraz sürebilir...";
+        } else if (shortcutStatus_.state == HomeShortcut::State::Added) {
+            shortcutText = isEn ? "Shortcut added to the HOME Menu." : "Kısayol ana menüye eklendi.";
+            shortcutNote = isEn ? "If it does not open, check your sigpatches." : "Açılmazsa sigpatches kurulumunu kontrol et.";
+        } else if (shortcutStatus_.state == HomeShortcut::State::RunningFromShortcut) {
+            shortcutText = isEn ? "SwitchDeck is running from the shortcut now." : "SwitchDeck şu anda kısayoldan çalışıyor.";
+            shortcutNote = isEn ? "Start it from the Homebrew Menu to add it again." : "Yeniden eklemek için Homebrew Menu'den başlat.";
+        } else if (shortcutStatus_.state == HomeShortcut::State::NotOnSdCard) {
+            shortcutText = isEn ? "SwitchDeck was not started from the SD card." : "SwitchDeck SD karttan başlatılmadı.";
+            shortcutNote = isEn ? "Start it from the Homebrew Menu and try again." : "Homebrew Menu'den başlatıp yeniden dene.";
+        } else if (shortcutStatus_.state == HomeShortcut::State::Failed) {
+            shortcutText = isEn ? "The shortcut could not be added." : "Kısayol eklenemedi.";
+            if (!shortcutStatus_.error.empty()) shortcutText += (isEn ? " Error: " : " Hata: ") + shortcutStatus_.error;
+        }
+
+        RowControlRects shortcut;
+        shortcut.rowIndex = 2;
+        shortcut.cardRect = {316, startY + 2 * (rowH + gap), 936, 132};
+        drawCard(renderer, shortcut.cardRect, focusedRow_ == 2, isLight, isOled);
+        drawText(renderer, fontNormal, isEn ? "HOME Menu Shortcut" : "Ana Menü Kısayolu", shortcut.cardRect.x + 24, shortcut.cardRect.y + 22, textPrimary);
+        drawText(renderer, fontSmall, shortcutText, shortcut.cardRect.x + 24, shortcut.cardRect.y + 60, textMuted, false, 620);
+        drawText(renderer, fontSmall, shortcutNote, shortcut.cardRect.x + 24, shortcut.cardRect.y + 90, textMuted, false, 620);
+        shortcut.btnAction = {shortcut.cardRect.x + shortcut.cardRect.w - 260, shortcut.cardRect.y + 42, 236, 48};
+        const char* shortcutLabel = addingShortcut ? (isEn ? "Adding..." : "Ekleniyor...")
+            : confirmShortcut ? (isEn ? "Press Again" : "Tekrar Bas")
+            : (isEn ? "Add Shortcut" : "Kısayol Ekle");
+        drawPillButton(renderer, fontNormal, shortcutLabel, shortcut.btnAction,
+                       confirmShortcut ? SDL_Color{220, 38, 38, 255} : SDL_Color{37, 99, 235, 255}, {255, 255, 255, 255});
+        currentRowRects_.push_back(shortcut);
+
     } else if (activeTab_ == static_cast<int>(SettingsTab::About)) {
         // Tab 5: About (Hakkında) - Matching the exact visual layout requested
         RowControlRects rc;
@@ -707,7 +767,7 @@ SettingsEvent SettingsUI::adjustRow(int tab, int row, int dir, bool isClick, App
         if (row == 0) {
             activeField_ = ActiveField::IP;
             if (isClick) {
-                if (tryOpenNativeSwkbd("Bilgisayar IP Adresi (Örn: 192.168.1.43)", config_.host, 32, false)) {
+                if (tryOpenNativeSwkbd("Bilgisayar IP Adresi (Örn: 192.168.1.100)", config_.host, 32, false)) {
                     ioConfig = config_;
                 }
             }
@@ -741,6 +801,14 @@ SettingsEvent SettingsUI::adjustRow(int tab, int row, int dir, bool isClick, App
             config_.auto_reconnect = !config_.auto_reconnect;
             ioConfig = config_;
         } else if (row == 6) {
+            if (!isClick) return SettingsEvent::None;
+            if (sessionMovable_) return SettingsEvent::MoveSessionRequested;
+            const Uint32 now = SDL_GetTicks();
+            if (forgetConfirmUntil_ == 0 || SDL_TICKS_PASSED(now, forgetConfirmUntil_)) {
+                forgetConfirmUntil_ = std::max<Uint32>(1, now + 4000);
+                return SettingsEvent::None;
+            }
+            forgetConfirmUntil_ = 0;
             activeField_ = ActiveField::PairingCode;
             return SettingsEvent::ResetSessionRequested;
         }
@@ -763,8 +831,12 @@ SettingsEvent SettingsUI::adjustRow(int tab, int row, int dir, bool isClick, App
             config_.show_status_bar = !config_.show_status_bar;
             ioConfig = config_;
         } else if (row == 4) {
+            config_.animations = (config_.animations + step + 3) % 3;
+            ioConfig = config_;
+        } else if (row == 5) {
             // Reset to Defaults: restore default theme and clear any legacy overrides
             config_.theme = 0;
+            config_.animations = 0;
             config_.button_scale_pct = 100;
             config_.spacing_override = -1;
             config_.radius_override = -1;
@@ -889,6 +961,16 @@ SettingsEvent SettingsUI::adjustRow(int tab, int row, int dir, bool isClick, App
         if (row == 1 && isClick) {
             updateStatusMsg_ = "GitHub kontrol edildi: Sürümünüz Güncel (" SWITCHDECK_VERSION_TAG ")";
             return SettingsEvent::CheckUpdateRequested;
+        }
+        if (row == 2) {
+            if (!isClick || shortcutStatus_.state == HomeShortcut::State::Working) return SettingsEvent::None;
+            const Uint32 now = SDL_GetTicks();
+            if (shortcutConfirmUntil_ == 0 || SDL_TICKS_PASSED(now, shortcutConfirmUntil_)) {
+                shortcutConfirmUntil_ = std::max<Uint32>(1, now + 8000);
+                return SettingsEvent::None;
+            }
+            shortcutConfirmUntil_ = 0;
+            return SettingsEvent::HomeShortcutRequested;
         }
 
     } else if (tab == static_cast<int>(SettingsTab::About)) {

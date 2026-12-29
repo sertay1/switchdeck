@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 #ifndef SWITCHDECK_VERSION
-#define SWITCHDECK_VERSION "1.0.0"
+#define SWITCHDECK_VERSION "1.0.1"
 #endif
 #define SWITCHDECK_VERSION_TAG "v" SWITCHDECK_VERSION
 

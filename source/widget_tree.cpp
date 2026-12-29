@@ -274,6 +274,10 @@ struct UIRenderer::WidgetTree {
         bool supported = true;
         bool textFits = true;
         int parentCross = 0;
+        // A rotated box draws its children inside content and then turns them about the pivot.
+        double rotation = 0;
+        SDL_FPoint pivot{};
+        SDL_Rect content{};
     };
 
     UIRenderer& ui;
@@ -320,10 +324,7 @@ struct UIRenderer::WidgetTree {
         if (button.widgetType == "Slider" &&
             (key == "value" || key == "lead" || key == "valueText" || key == "percent")) {
             if (!button.sliderShowValue) return {};
-            if (button.sliderValueText.empty() || button.sliderValueText.find('%') != std::string::npos ||
-                (button.sliderMin == 0 && (button.sliderMax == 1 || button.sliderMax == 100))) {
-                return std::to_string(static_cast<int>(std::lround(std::clamp(button.sliderLevel, 0.0f, 1.0f) * 100))) + "%";
-            }
+            return sliderReadout(button);
         }
         if (type == "macrodeck.progress-text") {
             if (button.widgetType == "MusicPlayer" && !button.musicHasTrack) return {};
@@ -462,8 +463,7 @@ struct UIRenderer::WidgetTree {
         const bool stack = type == "ui.stack" || type == "ui.button" || type == "ui.list";
         const bool layer = type == "ui.layer";
         const bool modifier = type == "ui.modifier" && !props.contains("mask");
-        const bool transform = type == "ui.transform" &&
-                               jsonDouble(props, "rotation", jsonDouble(props, "rotate", 0)) == 0;
+        const bool transform = type == "ui.transform";
         const bool text = textComponent(type);
         const bool grid = type == "ui.grid";
         const bool leaf = text || type == "ui.image" || type == "ui.icon" ||
@@ -510,6 +510,10 @@ struct UIRenderer::WidgetTree {
             const int x = area.x + static_cast<int>(std::lround((area.w - w) * pivotX + area.w * offsetX));
             const int y = area.y + static_cast<int>(std::lround((area.h - h) * pivotY + area.h * offsetY));
             area = {x, y, w, h};
+            const double rotation = jsonDouble(props, "rotation", jsonDouble(props, "rotate", 0));
+            if (std::isfinite(rotation)) box.rotation = std::remainder(rotation, 360.0);
+            box.pivot = {static_cast<float>(x + w * pivotX), static_cast<float>(y + h * pivotY)};
+            box.content = area;
         }
         const SDL_Rect inner = inset(area, length(props, "padding", area));
         const bool across = jsonStr(props, "direction") == "horizontal";
@@ -644,12 +648,8 @@ struct UIRenderer::WidgetTree {
 
     void image(const std::string& id, const Json& props, SDL_Rect area, double opacity, double scale = 1) {
         int w = 0, h = 0;
-        auto* texture = state.getResourceTexture(id, &w, &h, now);
-        if (id.empty() && button.widgetType == "ActionButton" && !button.iconBase64.empty()) {
-            texture = button.iconTexture;
-            w = button.iconWidth;
-            h = button.iconHeight;
-        }
+        const bool inlineIcon = id.empty() && button.widgetType == "ActionButton" && !button.iconBase64.empty();
+        auto* texture = ui.artworkTexture(state, inlineIcon ? state.iconKey(button) : id, now, &w, &h);
         if (!texture || w <= 0 || h <= 0 || area.w <= 0 || area.h <= 0) return;
         const bool cover = jsonStr(props, "fit") == "cover";
         const double xScale = static_cast<double>(area.w) / w;
@@ -672,7 +672,8 @@ struct UIRenderer::WidgetTree {
         SDL_SetTextureColorMod(texture, channel(tint.r), channel(tint.g), channel(tint.b));
         SDL_SetTextureAlphaMod(texture, static_cast<Uint8>(std::clamp(opacity, 0.0, 1.0) * tint.a));
         const bool spinningDisc = id == "app.macro-deck.music-player.disc-spinning";
-        if (spinningDisc) {
+        if (spinningDisc && ui.animate_) {
+            ui.needsMotion(Motion::Smooth);
             SDL_RenderCopyEx(ui.renderer_, texture, nullptr, &dest, (now % 2400) * 360.0 / 2400.0,
                              nullptr, SDL_FLIP_NONE);
         } else {
@@ -711,7 +712,8 @@ struct UIRenderer::WidgetTree {
             animation.started = now;
         }
         if (id == animation.shownId && animation.shownStyle != props) animation.shownStyle = props;
-        const double phase = std::min(1.0, (now - animation.started) / 220.0);
+        const double phase = ui.animate_ ? std::min(1.0, (now - animation.started) / 220.0) : 1.0;
+        if (phase < 1) ui.needsMotion(Motion::Smooth);
         const double eased = 1.0 - std::pow(1.0 - phase, 3);
         if (!animation.previousId.empty() && phase < 1 &&
             state.getResourceTexture(animation.previousId)) {
@@ -904,9 +906,13 @@ struct UIRenderer::WidgetTree {
     }
 
     void buttonRing(const Json& props, SDL_Rect area, int radius, double opacity) {
-        const auto style = jsonStr(props, "borderStyle", button.borderStyle);
-
+        auto style = jsonStr(props, "borderStyle", button.borderStyle);
         if (style.empty() || style == "none" || style == "off") return;
+        const bool cycles = style == "hue-shift" || style == "rgb" || style == "ants";
+        if (cycles || style == "heartbeat" || style == "breathing" || style == "blink" || style == "comet") {
+            if (ui.animate_) ui.needsMotion(style == "blink" ? Motion::Frames : Motion::Smooth);
+            else if (!cycles) style = "solid";
+        }
         const int thickness = std::max(2, static_cast<int>(std::lround(2 * cellScale)));
         const SDL_Color configured{button.borderR, button.borderG, button.borderB, 255};
         auto color = colorOf(jsonStr(props, "borderColor"), button.hasBorder ? configured : accent());
@@ -917,7 +923,7 @@ struct UIRenderer::WidgetTree {
         else if (style == "breathing" || style == "comet") period = 3600;
         else if (style == "ants") period = 12000;
         else if (style == "hue-shift") period = 8000;
-        const auto phase = (now % period) / static_cast<double>(period);
+        const auto phase = ui.animate_ ? (now % period) / static_cast<double>(period) : 0.0;
         if (style == "heartbeat") {
             const auto pulse = [&](double at) { return std::max(0.0, 1 - std::abs(phase - at) * 15); };
             alpha *= 0.25 + 0.75 * std::max(pulse(0.11), pulse(0.25) * 0.8);
@@ -984,6 +990,32 @@ struct UIRenderer::WidgetTree {
         SDL_SetRenderDrawBlendMode(ui.renderer_, SDL_BLENDMODE_BLEND);
     }
 
+    bool paintRotated(const Box& box, const SDL_Rect& clip, double opacity) {
+        auto* renderer = ui.renderer_;
+        auto* layer = ui.rotationLayer();
+        int width = 0, height = 0;
+        if (!layer || SDL_QueryTexture(layer, nullptr, nullptr, &width, &height) != 0) return false;
+        auto* target = SDL_GetRenderTarget(renderer);
+        if (SDL_SetRenderTarget(renderer, layer) != 0) return false;
+        const SDL_Rect whole{0, 0, width, height};
+        SDL_RenderSetClipRect(renderer, &whole);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
+        SDL_RenderClear(renderer);
+        ++ui.rotationDepth_;
+        for (const auto& child : box.child) paint(child, opacity);
+        --ui.rotationDepth_;
+        SDL_SetRenderTarget(renderer, target);
+        SDL_RenderSetClipRect(renderer, &clip);
+        SDL_Rect part{};
+        if (SDL_IntersectRect(&box.content, &whole, &part)) {
+            const SDL_FRect place{static_cast<float>(part.x), static_cast<float>(part.y),
+                                  static_cast<float>(part.w), static_cast<float>(part.h)};
+            const SDL_FPoint center{box.pivot.x - place.x, box.pivot.y - place.y};
+            SDL_RenderCopyExF(renderer, layer, &part, &place, box.rotation, &center, SDL_FLIP_NONE);
+        }
+        return true;
+    }
+
     void paint(const Box& box, double inheritedOpacity = 1, bool root = false) {
         if (!box.node || box.area.w <= 0 || box.area.h <= 0) return;
         const auto& node = *box.node;
@@ -1046,8 +1078,8 @@ struct UIRenderer::WidgetTree {
                 textArea.y += (area.h - textArea.h) / 2;
                 ui.drawWrappedText(font, text, textArea, "center", center ? "center" : (end ? "right" : "left"), foreground);
             } else {
-                ui.drawText(font, text, area.x + (center ? area.w / 2 : (end ? area.w : 0)), area.y + area.h / 2,
-                            foreground, center, area.w, end, false, true);
+                ui.drawScrollingText(font, text, area.x + (center ? area.w / 2 : (end ? area.w : 0)), area.y + area.h / 2,
+                                     foreground, center, area.w, end, false, true);
             }
         } else if (type == "ui.shape") {
             const auto shape = jsonStr(props, "shape");
@@ -1078,8 +1110,9 @@ struct UIRenderer::WidgetTree {
         SDL_Rect childClip{};
         if (SDL_IntersectRect(&area, &oldClip, &childClip)) {
             SDL_RenderSetClipRect(ui.renderer_, &childClip);
-            for (const auto& child : box.child) {
-                paint(child, type == "ui.modifier" ? opacity : inheritedOpacity);
+            const double childOpacity = type == "ui.modifier" ? opacity : inheritedOpacity;
+            if (box.rotation == 0 || !paintRotated(box, childClip, childOpacity)) {
+                for (const auto& child : box.child) paint(child, childOpacity);
             }
             SDL_RenderSetClipRect(ui.renderer_, &oldClip);
         }
@@ -1100,10 +1133,12 @@ struct UIRenderer::WidgetTree {
         SDL_RenderSetClipRect(ui.renderer_, &outerClip);
     }
 
-    std::optional<LevelControl> levelAt(const Box& box, SDL_Point pointer) const {
+    std::optional<LevelControl> levelAt(const Box& box, SDL_Point screenPoint, const LevelControl::Turn& turn = {}) const {
+        const auto pointer = turn(screenPoint);
         if (!box.node || !SDL_PointInRect(&pointer, &box.area)) return std::nullopt;
+        const auto inner = box.rotation == 0 ? turn : turn.undo(box.rotation, box.pivot);
         for (auto it = box.child.rbegin(); it != box.child.rend(); ++it) {
-            if (auto hit = levelAt(*it, pointer)) return hit;
+            if (auto hit = levelAt(*it, screenPoint, inner)) return hit;
         }
         const auto type = jsonStr(*box.node, "type");
         const auto id = jsonStr(*box.node, "id");
@@ -1119,7 +1154,7 @@ struct UIRenderer::WidgetTree {
                             jsonStr(props, "interaction") == "relative", type == "ui.dial",
                             adjust || (stockSlider && !change), change || (stockSlider && !adjust), doublePress,
                             nodeLevel(*box.node, props), static_cast<float>(std::clamp(jsonDouble(props, "step"), 0.0, 1.0)),
-                            start, sweep};
+                            start, sweep, turn};
     }
 
     bool hasVisible(const Box& box, const std::function<bool(const Json&, SDL_Rect)>& matches) const {
@@ -1128,10 +1163,12 @@ struct UIRenderer::WidgetTree {
         return std::any_of(box.child.begin(), box.child.end(), [&](const Box& child) { return hasVisible(child, matches); });
     }
 
-    std::string buttonAt(const Box& box, SDL_Point point) const {
+    std::string buttonAt(const Box& box, SDL_Point screenPoint, const LevelControl::Turn& turn = {}) const {
+        const auto point = turn(screenPoint);
         if (!box.node || !SDL_PointInRect(&point, &box.area)) return {};
+        const auto inner = box.rotation == 0 ? turn : turn.undo(box.rotation, box.pivot);
         for (auto it = box.child.rbegin(); it != box.child.rend(); ++it) {
-            auto id = buttonAt(*it, point);
+            auto id = buttonAt(*it, screenPoint, inner);
             if (!id.empty()) return id;
         }
         if (jsonStr(*box.node, "type") == "ui.button" && declaresEvent(*box.node, "press") &&
@@ -1178,12 +1215,13 @@ bool UIRenderer::renderWidgetTree(const DeckButton& btn, const SDL_Rect& rect,
     if (!rootButton && btn.widgetType == "ActionButton" && btn.visualPressFraction > 0) {
         drawRoundedBox(renderer_, rect, radius, {255, 255, 255, static_cast<Uint8>(51 * btn.visualPressFraction)});
     }
-    if (btn.widgetType == "Slider" && btn.sliderShowValue && !tree.hasVisible(layout, [&](const Json& node, SDL_Rect box) {
+    const auto value = btn.widgetType == "Slider" && btn.sliderShowValue ? sliderReadout(btn) : std::string{};
+    if (!value.empty() && !tree.hasVisible(layout, [&](const Json& node, SDL_Rect box) {
             const auto type = jsonStr(node, "type");
-            return textComponent(type) && box.h >= 9 &&
-                   tree.label(node, object(node, "properties"), type).find('%') != std::string::npos;
+            if (!textComponent(type) || box.h < 9) return false;
+            const auto shown = tree.label(node, object(node, "properties"), type);
+            return shown == value || shown.find('%') != std::string::npos;
         })) {
-        const auto value = std::to_string(static_cast<int>(std::lround(std::clamp(btn.sliderLevel, 0.0f, 1.0f) * 100))) + "%";
         const auto color = config.theme == 1 ? SDL_Color{22, 25, 30, 255} : SDL_Color{245, 245, 245, 255};
         const bool vertical = btn.sliderIsVertical;
         const int size = std::clamp(std::min(rect.w, rect.h) / 7, 9, 18);
@@ -1218,11 +1256,25 @@ std::optional<std::string> UIRenderer::getWidgetTreeButtonAt(int x, int y, const
     return nodeId;
 }
 
+UIRenderer::LevelControl::Turn UIRenderer::LevelControl::Turn::undo(double degrees, SDL_FPoint pivot) const {
+    const double cosine = std::cos(degrees * radians), sine = std::sin(degrees * radians);
+    // On screen (y down) a clockwise turn is [cos -sin; sin cos]; this applies its inverse after the current one.
+    Turn next;
+    next.c = cosine * c + sine * s;
+    next.s = cosine * s - sine * c;
+    const double dx = x - pivot.x, dy = y - pivot.y;
+    next.x = pivot.x + cosine * dx + sine * dy;
+    next.y = pivot.y - sine * dx + cosine * dy;
+    return next;
+}
+
 float UIRenderer::LevelControl::snap(float value) const {
     return std::clamp(step > 0 ? std::round(value / step) * step : value, 0.0f, 1.0f);
 }
 
 float UIRenderer::LevelControl::valueAt(SDL_Point pointer, SDL_Point previous, float previousLevel, bool beginning) const {
+    pointer = turn(pointer);
+    previous = turn(previous);
     if (dial) {
         const double x = area.x + area.w * 0.5;
         const double y = area.y + area.h * 0.5;

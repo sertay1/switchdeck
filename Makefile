@@ -19,7 +19,7 @@ ROMFS		:=	romfs
 
 APP_TITLE	:=	SwitchDeck
 APP_AUTHOR	:=	SertAy
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	1.0.1
 ICON		:=	icon.jpg
 
 #---------------------------------------------------------------------------------
@@ -119,11 +119,12 @@ all: $(BUILD)
 
 $(BUILD):
 	@[ -d $@ ] || mkdir -p $@
+	@$(MAKE) --no-print-directory -f $(CURDIR)/forwarder/Makefile BUILD=$(CURDIR)/$(BUILD)/forwarder OUT=$(CURDIR)/$(ROMFS)/forwarder
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(TARGET).pfs0 $(TARGET).nso $(TARGET).nro $(TARGET).nacp $(TARGET).elf
+	@rm -fr $(BUILD) $(ROMFS)/forwarder $(TARGET).pfs0 $(TARGET).nso $(TARGET).nro $(TARGET).nacp $(TARGET).elf
 
 else
 
@@ -132,9 +133,9 @@ ifeq ($(strip $(APP_JSON)),)
 all	:	$(OUTPUT).nro
 
 ifeq ($(strip $(NO_NACP)),)
-$(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp $(wildcard $(TOPDIR)/$(ROMFS)/*)
+$(OUTPUT).nro	:	$(OUTPUT).elf $(OUTPUT).nacp $(wildcard $(TOPDIR)/$(ROMFS)/* $(TOPDIR)/$(ROMFS)/forwarder/*)
 else
-$(OUTPUT).nro	:	$(OUTPUT).elf $(wildcard $(TOPDIR)/$(ROMFS)/*)
+$(OUTPUT).nro	:	$(OUTPUT).elf $(wildcard $(TOPDIR)/$(ROMFS)/* $(TOPDIR)/$(ROMFS)/forwarder/*)
 endif
 
 else

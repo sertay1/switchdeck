@@ -1,5 +1,7 @@
 #include "ws_client.hpp"
 #include "deck_state.hpp"
+#include "http_response.hpp"
+#include "server_clock.hpp"
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netinet/in.h>
@@ -39,36 +41,6 @@ static std::string urlEncode(const std::string& value) {
         }
     }
     return escaped.str();
-}
-
-static std::string decodeChunkedBody(const std::string& raw) {
-    std::string out;
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        size_t lineEnd = raw.find("\r\n", pos);
-        if (lineEnd == std::string::npos) break;
-        std::string hexLen = raw.substr(pos, lineEnd - pos);
-        size_t semi = hexLen.find(';');
-        if (semi != std::string::npos) hexLen = hexLen.substr(0, semi);
-        size_t chunkLen = 0;
-        try {
-            chunkLen = std::stoul(hexLen, nullptr, 16);
-        } catch (...) {
-            return raw;
-        }
-        pos = lineEnd + 2;
-        if (chunkLen == 0) break;
-        if (pos + chunkLen > raw.size()) {
-            out.append(raw.data() + pos, raw.size() - pos);
-            break;
-        }
-        out.append(raw.data() + pos, chunkLen);
-        pos += chunkLen;
-        if (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') {
-            pos += 2;
-        }
-    }
-    return out;
 }
 
 static std::string cleanJsonString(const std::string& s) {
@@ -146,8 +118,16 @@ void WebSocketClient::updateConfig(const AppConfig& config) {
     settings.pairing_code = config_.pairing_code;
     settings.copySessionFrom(config_);
     config_ = std::move(settings);
-    ConfigManager::save(config_);
+    ConfigManager::saveLater(config_);
     httpCv_.notify_all();
+}
+
+void WebSocketClient::moveSession(const std::string& host, int port) {
+    disconnect();
+    std::lock_guard<std::mutex> lock(configMutex_);
+    config_.host = host;
+    config_.port = port;
+    ConfigManager::saveLater(config_);
 }
 
 void WebSocketClient::resetSession() {
@@ -163,10 +143,11 @@ void WebSocketClient::resetSession() {
 
 void WebSocketClient::connect(const AppConfig& config) {
     disconnect();
+    serverClock().reset();
     {
         std::lock_guard<std::mutex> lock(configMutex_);
         config_ = config;
-        ConfigManager::save(config_);
+        ConfigManager::saveLater(config_);
     }
     running_ = true;
     pingMs_ = -1;
@@ -815,6 +796,12 @@ void WebSocketClient::requestResourceImage(const std::string& widgetId, const st
     httpCv_.notify_all();
 }
 
+void WebSocketClient::postponeResource(const std::string& resourceId, int seconds) {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (resourceRetryAfter_.size() >= 512) resourceRetryAfter_.erase(resourceRetryAfter_.begin());
+    resourceRetryAfter_[resourceId] = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+}
+
 void WebSocketClient::requestDeckReload() {
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
@@ -857,7 +844,7 @@ void WebSocketClient::updateFolderLayout(const std::string& folderId, int rows, 
     httpCv_.notify_all();
 }
 
-void WebSocketClient::poll() {
+bool WebSocketClient::poll() {
     std::queue<std::string> messagesToDispatch;
     std::queue<ResourceImageResult> resourcesToDispatch;
     {
@@ -865,6 +852,7 @@ void WebSocketClient::poll() {
         messagesToDispatch.swap(incomingQueue_);
         resourcesToDispatch.swap(resourceResultQueue_);
     }
+    const bool received = !messagesToDispatch.empty() || !resourcesToDispatch.empty();
 
     while (!messagesToDispatch.empty()) {
         const std::string& m = messagesToDispatch.front();
@@ -904,14 +892,14 @@ void WebSocketClient::poll() {
         }
         resourcesToDispatch.pop();
     }
+    return received;
 }
 
-bool WebSocketClient::httpRequest(const std::string& method, const std::string& host, int port, const std::string& path,
-                                  bool useAuth, const std::string& extraHeaders, const std::string& body,
-                                  int& outStatusCode, std::string& outBody) {
-    outStatusCode = 0;
-    outBody.clear();
-
+// Sends one request and collects the raw reply. Returns false when the request could not be delivered.
+bool WebSocketClient::exchangeHttp(const std::string& host, int port, const std::string& request, int responseTimeoutMs,
+                                   std::string& raw, bool& peerClosed, bool& timedOut) {
+    raw.clear();
+    peerClosed = timedOut = false;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) return false;
 
@@ -941,6 +929,53 @@ bool WebSocketClient::httpRequest(const std::string& method, const std::string& 
         return false;
     }
 
+    size_t totalSent = 0;
+    while (totalSent < request.size()) {
+        ssize_t s = send(sock, request.data() + totalSent, request.size() - totalSent, 0);
+        if (s <= 0) {
+            close(sock);
+            return false;
+        }
+        totalSent += static_cast<size_t>(s);
+    }
+
+    // Wait in short slices so disconnect() never has to sit out the whole timeout.
+    timeval slice{0, 100000};
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &slice, sizeof(slice));
+    char buffer[4096];
+    auto lastData = std::chrono::steady_clock::now();
+    while (running_) {
+        const auto bytes = recv(sock, buffer, sizeof(buffer), 0);
+        if (bytes > 0) {
+            constexpr size_t maxResponseBytes = 8 * 1024 * 1024;
+            if (static_cast<size_t>(bytes) > maxResponseBytes - raw.size()) {
+                close(sock);
+                return false;
+            }
+            raw.append(buffer, static_cast<size_t>(bytes));
+            lastData = std::chrono::steady_clock::now();
+            continue;
+        }
+        if (bytes == 0) {
+            peerClosed = true;
+            break;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+        if (std::chrono::steady_clock::now() - lastData >= std::chrono::milliseconds(responseTimeoutMs)) {
+            timedOut = true;
+            break;
+        }
+    }
+    close(sock);
+    return running_;
+}
+
+bool WebSocketClient::httpRequest(const std::string& method, const std::string& host, int port, const std::string& path,
+                                  bool useAuth, const std::string& extraHeaders, const std::string& body,
+                                  int& outStatusCode, std::string& outBody, int responseTimeoutMs) {
+    outStatusCode = 0;
+    outBody.clear();
+
     AppConfig cfg = getCurrentConfig();
 
     // Use HTTP/1.0 so Kestrel does not use chunked encoding and closes immediately after sending body
@@ -966,87 +1001,52 @@ bool WebSocketClient::httpRequest(const std::string& method, const std::string& 
         req << body;
     }
 
-    std::string reqStr = req.str();
-    size_t totalSent = 0;
-    while (totalSent < reqStr.size()) {
-        ssize_t s = send(sock, reqStr.data() + totalSent, reqStr.size() - totalSent, 0);
-        if (s <= 0) {
-            close(sock);
-            return false;
+    std::string raw;
+    bool peerClosed = false;
+    bool timedOut = false;
+    const auto sent = ServerClock::localNow();
+    if (!exchangeHttp(host, port, req.str(), responseTimeoutMs, raw, peerClosed, timedOut)) return false;
+    const auto received = ServerClock::localNow();
+
+    HttpResponse response;
+    if (!parseHttpResponse(raw, peerClosed, response)) {
+        if (timedOut && raw.empty()) outStatusCode = responsePending;
+        return false;
+    }
+
+    for (const auto& header : response.headers) {
+        if (header.first != "date") continue;
+        if (const auto date = parseHttpDate(header.second)) serverClock().addSample(*date, sent, received);
+    }
+
+    // Keep a rotated cookie even when the rest of the response was lost.
+    if (response.status == 200 && (path == "/api/auth/refresh" || path == "/api/auth/device-enrollment/redeem")) {
+        for (const auto& header : response.headers) {
+            if (header.first != "set-cookie") continue;
+            const auto cookie = header.second.substr(0, header.second.find(';'));
+            if (cookie.find('=') == std::string::npos) continue;
+            std::lock_guard<std::mutex> lock(configMutex_);
+            config_.refresh_cookie = cookie;
+            ConfigManager::save(config_);
         }
-        totalSent += static_cast<size_t>(s);
-    }
-
-    std::string respStr;
-    char buffer[4096];
-    while (running_) {
-        int bytes = recv(sock, buffer, sizeof(buffer), 0);
-        if (bytes <= 0) break;
-        constexpr size_t maxResponseBytes = 8 * 1024 * 1024;
-        if (static_cast<size_t>(bytes) > maxResponseBytes - respStr.size()) {
-            close(sock);
-            return false;
-        }
-        respStr.append(buffer, bytes);
-    }
-    close(sock);
-    if (!running_) return false;
-
-    size_t headerEnd = respStr.find("\r\n\r\n");
-    if (headerEnd == std::string::npos) return false;
-
-    std::string headers = respStr.substr(0, headerEnd);
-    outBody = respStr.substr(headerEnd + 4);
-
-    // Parse HTTP Status Code
-    size_t space1 = headers.find(' ');
-    if (space1 != std::string::npos && space1 + 4 <= headers.size()) {
-        try {
-            outStatusCode = std::stoi(headers.substr(space1 + 1, 3));
-        } catch (...) {}
-    }
-
-    // Parse Set-Cookie if present
-    std::istringstream hStream(headers);
-    std::string hLine;
-    bool isChunked = false;
-    while (std::getline(hStream, hLine)) {
-        if (!hLine.empty() && hLine.back() == '\r') hLine.pop_back();
-        std::string lower = hLine;
-        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-        if (lower.find("set-cookie:") == 0 && outStatusCode == 200 &&
-            (path == "/api/auth/refresh" || path == "/api/auth/device-enrollment/redeem")) {
-            std::string val = hLine.substr(11);
-            while (!val.empty() && val.front() == ' ') val.erase(0, 1);
-            size_t semi = val.find(';');
-            std::string cookiePair = (semi != std::string::npos) ? val.substr(0, semi) : val;
-            if (!cookiePair.empty() && cookiePair.find('=') != std::string::npos) {
-                std::lock_guard<std::mutex> lock(configMutex_);
-                config_.refresh_cookie = cookiePair;
-                ConfigManager::save(config_);
-            }
-        } else if (lower.find("transfer-encoding:") == 0 && lower.find("chunked") != std::string::npos) {
-            isChunked = true;
-        }
-    }
-
-    if (isChunked) {
-        outBody = decodeChunkedBody(outBody);
     }
 
     // Automatically refresh JWT access token if an authenticated request returns 401
-    if (running_ && useAuth && outStatusCode == 401) {
+    if (useAuth && response.status == 401) {
         const auto result = tryRefreshToken(cfg.access_token);
         if (result == RefreshResult::Ready) {
             return httpRequest(method, host, port, path, false /* prevent infinite recursion */,
                                "Authorization: Bearer " + getCurrentConfig().access_token +
                                (extraHeaders.empty() ? "" : ("\r\n" + extraHeaders)),
-                               body, outStatusCode, outBody);
+                               body, outStatusCode, outBody, responseTimeoutMs);
         }
+        // An expired token is only final once the server refuses to renew it.
+        if (result == RefreshResult::Unavailable) return false;
     }
 
-    return true;
+    outStatusCode = response.status;
+    outBody = std::move(response.body);
+    return response.complete;
 }
 
 WebSocketClient::RefreshResult WebSocketClient::tryRefreshToken(const std::string& rejectedToken) {
@@ -1058,7 +1058,7 @@ WebSocketClient::RefreshResult WebSocketClient::tryRefreshToken(const std::strin
 
     int code = 0;
     std::string body;
-    if (!httpRequest("POST", cfg.host, cfg.port, "/api/auth/refresh", false, "", "", code, body)) {
+    if (!httpRequest("POST", cfg.host, cfg.port, "/api/auth/refresh", false, "", "", code, body, 5000)) {
         return RefreshResult::Unavailable;
     }
     if (code == 401 || code == 403) return RefreshResult::Rejected;
@@ -1458,11 +1458,9 @@ void WebSocketClient::httpWorker() {
                 std::lock_guard<std::mutex> lock(queueMutex_);
                 resourceResultQueue_.push({task.arg1, cacheKey, std::move(imgBytes)});
             } else {
+                postponeResource(cacheKey, task.musicCover ? 2 : (c == 404 ? 120 : 15));
                 std::lock_guard<std::mutex> lock(queueMutex_);
                 requestedResources_.erase(cacheKey);
-                if (resourceRetryAfter_.size() >= 512) resourceRetryAfter_.erase(resourceRetryAfter_.begin());
-                resourceRetryAfter_[cacheKey] = std::chrono::steady_clock::now() +
-                    std::chrono::seconds(task.musicCover ? 2 : (c == 404 ? 120 : 15));
             }
         } else if (task.type == HttpTask::Type::ReloadDeck) {
             if (fetchDeckFromServer()) fetchAppearanceFonts();
@@ -1506,7 +1504,9 @@ void WebSocketClient::actionWorker() {
         std::string response;
         const bool received = httpRequest("POST", config.host, config.port, "/api/actions/execute",
                                           true, "", body.dump(), status, response);
-        if (!received || status < 200 || status >= 300) {
+        // Macro Deck answers after the macro ends, so a slow reply only means that it is still running.
+        const bool stillRunning = !received && status == responsePending;
+        if (!stillRunning && (!received || status < 200 || status >= 300)) {
             reportActionError(status > 0 ? "HTTP " + std::to_string(status) : "unconfirmed");
         }
     }
@@ -1550,7 +1550,7 @@ void WebSocketClient::workerThread() {
                 int status = 0;
                 std::string respBody;
                 if (!httpRequest("POST", cfg.host, cfg.port, "/api/auth/device-enrollment/redeem",
-                                 false, "", redeemBody.dump(), status, respBody)) {
+                                 false, "", redeemBody.dump(), status, respBody, 5000)) {
                     setStatus(WsState::Disconnected, "Sunucuya ulasilamadi (" + cfg.host + ":" + std::to_string(cfg.port) + ")");
                     if (!waitToReconnect(std::chrono::seconds(3))) break;
                     continue;
@@ -1628,7 +1628,8 @@ void WebSocketClient::workerThread() {
             }
 
             if (!ticketOk || ticketStatus != 200) {
-                setStatus(WsState::Disconnected, "Bilet alinamadi (HTTP " + std::to_string(ticketStatus) + ")");
+                setStatus(WsState::Disconnected, ticketOk ? "Bilet alinamadi (HTTP " + std::to_string(ticketStatus) + ")"
+                                                          : "Macro Deck yanit vermedi, yeniden denenecek");
                 if (!waitToReconnect(std::chrono::seconds(3))) break;
                 continue;
             }

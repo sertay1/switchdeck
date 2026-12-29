@@ -17,6 +17,7 @@
 #include "widget_localization.hpp"
 #include "ui_renderer.hpp"
 #include "updater.hpp"
+#include "home_shortcut.hpp"
 
 static bool hasPrimaryUiEvent(const DeckButton& button, const std::string& event) {
     return !button.sessionId.empty() && !button.primaryNodeId.empty() &&
@@ -90,8 +91,7 @@ static void triggerMusicPlayerSubButton(WebSocketClient& ws, DeckButton& btn, in
 }
 
 int main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
+    const std::string nroPath = argc > 0 && argv[0] ? argv[0] : "";
 
 #ifdef __SWITCH__
     romfsInit();
@@ -116,6 +116,16 @@ int main(int argc, char* argv[]) {
     AppConfig config = ConfigManager::load();
 
 #ifdef __SWITCH__
+    float systemBrightness = 0;
+    const bool hasSystemBrightness = R_SUCCEEDED(lblGetCurrentBrightnessSetting(&systemBrightness));
+    const auto restoreBrightness = [&]() {
+        // Leave the level alone if it was changed from outside SwitchDeck in the meantime.
+        float current = 0;
+        if (!hasSystemBrightness || R_FAILED(lblGetCurrentBrightnessSetting(&current)) ||
+            std::abs(current - config.brightness_pct / 100.0f) > 0.02f) return;
+        lblSetCurrentBrightnessSetting(systemBrightness);
+        lblApplyCurrentBrightnessSettingToBacklight();
+    };
     float initBrightness = std::clamp(static_cast<float>(config.brightness_pct) / 100.0f, 0.05f, 1.0f);
     lblSetCurrentBrightnessSetting(initBrightness);
     lblApplyCurrentBrightnessSettingToBacklight();
@@ -126,6 +136,7 @@ int main(int argc, char* argv[]) {
         AppUpdater::cleanup();
         std::cerr << "Failed to initialize UI renderer!\n";
 #ifdef __SWITCH__
+        restoreBrightness();
         lblExit();
         psmExit();
         socketExit();
@@ -155,6 +166,8 @@ int main(int argc, char* argv[]) {
         } else {
             config.copySessionFrom(AppConfig{});
         }
+        ui.getSettingsUI().setSessionMovable(!config.sameServer(connectedConfig) &&
+            (!connectedConfig.access_token.empty() || !connectedConfig.refresh_cookie.empty()));
         ui.getSettingsUI().syncFromConfig(config);
     };
 
@@ -193,6 +206,44 @@ int main(int argc, char* argv[]) {
         resourcesChanged = true;
     };
 
+    const auto folderChanged = [&]() {
+        if (config.remember_last_folder) {
+            config.last_folder_id = deckState.getCurrentFolderId();
+            ws.updateConfig(config);
+        }
+        syncCurrentFolder();
+    };
+
+    const auto handleSettingsEvent = [&](SettingsEvent sev) {
+        if (sev == SettingsEvent::ConnectRequested) {
+            ui.getSettingsUI().close();
+            connectToDeck();
+        } else if (sev == SettingsEvent::ResetSessionRequested) {
+            resetSession();
+        } else if (sev == SettingsEvent::MoveSessionRequested) {
+            ui.getSettingsUI().close();
+            ws.moveSession(config.host, config.port);
+            connectToDeck();
+        } else if (sev == SettingsEvent::AutoDiscoverRequested) {
+            ws.startAutoDiscovery(config.port);
+        } else if (sev == SettingsEvent::ReloadDeckRequested) {
+            ws.requestDeckReload();
+        } else if (sev == SettingsEvent::ProfileChanged) {
+            ws.updateConfig(config);
+            ws.requestDeckReload();
+        } else if (sev == SettingsEvent::FolderChanged) {
+            ws.updateConfig(config);
+            syncCurrentFolder();
+        } else if (sev == SettingsEvent::GridSettingsChanged || sev == SettingsEvent::ConfigChanged) {
+            ws.updateConfig(config);
+        } else if (sev == SettingsEvent::CheckUpdateRequested) {
+            ui.getSettingsUI().setUpdateStatus("GitHub denetleniyor...");
+            AppUpdater::requestCheck(SWITCHDECK_VERSION_TAG);
+        } else if (sev == SettingsEvent::HomeShortcutRequested) {
+            HomeShortcut::requestInstall(nroPath);
+        }
+    };
+
     auto performWidgetNavigation = [&](const DeckButton& btn) -> bool {
         if (btn.navCommand.empty()) return false;
         bool moved = false;
@@ -204,11 +255,7 @@ int main(int argc, char* argv[]) {
             moved = deckState.goBackFolder(ui.getRenderer());
         }
         if (moved) {
-            if (config.remember_last_folder) {
-                config.last_folder_id = deckState.getCurrentFolderId();
-                ws.updateConfig(config);
-            }
-            syncCurrentFolder();
+            folderChanged();
         }
         return moved;
     };
@@ -342,11 +389,7 @@ int main(int argc, char* argv[]) {
                             moved = deckState.goBackFolder(ui.getRenderer());
                         }
                         if (moved) {
-                            if (config.remember_last_folder) {
-                                config.last_folder_id = deckState.getCurrentFolderId();
-                                ws.updateConfig(config);
-                            }
-                            syncCurrentFolder();
+                            folderChanged();
                         }
                     }
                     return;
@@ -386,7 +429,9 @@ int main(int argc, char* argv[]) {
             if (res.resourceId.rfind("font:", 0) == 0) {
                 ui.setWidgetFontBytes(res.resourceId.substr(5), res.rawBytes);
             } else {
-                deckState.setWidgetImageBytes(res.widgetId, res.resourceId, res.rawBytes, ui.getRenderer());
+                const auto result = deckState.setWidgetImageBytes(res.resourceId, res.rawBytes, ui.getRenderer());
+                if (result == DeckState::ImageResult::Unreadable) ws.postponeResource(res.resourceId, 120);
+                if (result == DeckState::ImageResult::NoRoom) ws.postponeResource(res.resourceId, 15);
             }
         }
     );
@@ -466,7 +511,14 @@ int main(int argc, char* argv[]) {
         int revision;
     };
     std::optional<TouchRelease> touchRelease;
+    // Macro Deck 2 expects a release after every press, including cancelled touches.
+    const auto sendLegacyButton = [&](const char* method, int row, int col) {
+        ws.sendText(nlohmann::json{{"Method", method}, {"Message", std::to_string(row) + "_" + std::to_string(col)}}.dump());
+    };
     const auto endTouch = [&]() {
+        if (activeTouchTarget && activeTouchTarget->widgetId.empty()) {
+            sendLegacyButton("BUTTON_RELEASE", activeTouchTarget->row, activeTouchTarget->col);
+        }
         if (touchRelease) {
             const auto* button = deckState.getButtonById(touchRelease->widget);
             const int revision = button && button->sessionId == touchRelease->session
@@ -595,30 +647,24 @@ int main(int argc, char* argv[]) {
             }
         } else if (!b->widgetId.empty()) {
             triggerDeckAction(ws, *b, "press", "onShortPress", b->hasShortPressFlow);
-        } else {
-            nlohmann::json req;
-            req["Method"] = "BUTTON_RELEASE";
-            req["Message"] = std::to_string(r) + "_" + std::to_string(c);
-            ws.sendText(req.dump());
         }
     };
 
     const auto applyLevel = [](DeckButton& button, float level, Uint32 tick) {
         button.sliderLevel = level;
         button.visualSliderLevel = level;
-        button.sliderValueText = std::to_string(static_cast<int>(std::lround(level * 100))) + " %";
+        button.sliderValueText = sliderTextForLevel(level, button.sliderMin, button.sliderMax,
+                                                    button.sliderStep, button.sliderValueText);
         button.lastLocalSlideTick = tick;
     };
 
-    auto adjustSliderAtFocus = [&](float delta) {
+    auto adjustSliderAtFocus = [&](int direction) {
         DeckButton* sb = deckState.getButton(ui.getFocusRow(), ui.getFocusCol());
         if (sb && sb->widgetType == "Slider") {
-            float newLvl = std::clamp(sb->sliderLevel + delta, 0.0f, 1.0f);
-            sb->sliderLevel = newLvl;
-            sb->visualSliderLevel = newLvl;
-            int pct = static_cast<int>(std::round(newLvl * 100.0f));
-            sb->sliderValueText = std::to_string(pct) + " %";
-            sb->lastLocalSlideTick = static_cast<Uint32>(SDL_GetTicks());
+            const double range = sb->sliderMax - sb->sliderMin;
+            const double levelStep = sb->sliderLevelStep > 0 ? sb->sliderLevelStep : range > 0 ? sb->sliderStep / range : 0;
+            const float newLvl = nudgeSliderLevel(sb->sliderLevel, direction, levelStep);
+            applyLevel(*sb, newLvl, SDL_GetTicks());
             std::string nid = !sb->sliderNodeId.empty() ? sb->sliderNodeId : (!sb->primaryNodeId.empty() ? sb->primaryNodeId : "root");
             if (!sb->sessionId.empty()) {
                 ws.sendUiEvent(sb->sessionId, nid, "adjust", newLvl, sb->revision);
@@ -631,6 +677,9 @@ int main(int argc, char* argv[]) {
     Uint32 lastResourceScan = 0;
     Uint32 lastSessionSync = 0;
     int lastRenderedDim = -1;
+    FramePacer pacer;
+    Uint32 lastChangeTick = SDL_GetTicks();
+
     bool running = true;
     while (running) {
 #ifdef __SWITCH__
@@ -673,7 +722,7 @@ int main(int argc, char* argv[]) {
 #endif
         }
 
-        ws.poll();
+        if (ws.poll()) lastChangeTick = nowTick;
         if (nowTick - lastSessionSync >= 250) {
             lastSessionSync = nowTick;
             syncSession();
@@ -774,6 +823,8 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        ui.getSettingsUI().setHomeShortcutStatus(HomeShortcut::status());
+
         // Trigger startup update check smoothly after 3.5 seconds (so app boots instantly)
         if (!startupUpdateCheckRequested && (nowTick - bootTick >= 3500)) {
             startupUpdateCheckRequested = true;
@@ -850,27 +901,7 @@ int main(int argc, char* argv[]) {
                 sev = ui.getSettingsUI().handleGamepad(SDL_CONTROLLER_BUTTON_A, config, deckState, ui.getRenderer());
             }
 
-            if (sev == SettingsEvent::ConnectRequested) {
-                ui.getSettingsUI().close();
-                connectToDeck();
-            } else if (sev == SettingsEvent::ResetSessionRequested) {
-                resetSession();
-            } else if (sev == SettingsEvent::AutoDiscoverRequested) {
-                ws.startAutoDiscovery(config.port);
-            } else if (sev == SettingsEvent::ReloadDeckRequested) {
-                ws.requestDeckReload();
-            } else if (sev == SettingsEvent::ProfileChanged) {
-                ws.updateConfig(config);
-                ws.requestDeckReload();
-            } else if (sev == SettingsEvent::FolderChanged) {
-                ws.updateConfig(config);
-                syncCurrentFolder();
-            } else if (sev == SettingsEvent::GridSettingsChanged || sev == SettingsEvent::ConfigChanged) {
-                ws.updateConfig(config);
-            } else if (sev == SettingsEvent::CheckUpdateRequested) {
-                ui.getSettingsUI().setUpdateStatus("GitHub denetleniyor...");
-                AppUpdater::requestCheck(SWITCHDECK_VERSION_TAG);
-            }
+            handleSettingsEvent(sev);
         } else {
             // Deck View Joy-Con Controls
             int curRows = deckState.getRows();
@@ -908,44 +939,32 @@ int main(int argc, char* argv[]) {
             if (kDown & HidNpadButton_A) {
                 const int row = ui.getFocusRow();
                 const int col = ui.getFocusCol();
-                if (auto* button = deckState.getButton(row, col); button && button->widgetType == "ActionButton") {
-                    button->pressFeedbackSeconds = 0.060f;
+                auto* button = deckState.getButton(row, col);
+                if (button && button->widgetType == "ActionButton") button->pressFeedbackSeconds = 0.060f;
+                if (button && button->widgetId.empty()) {
+                    sendLegacyButton("BUTTON_PRESS", row, col);
+                    sendLegacyButton("BUTTON_RELEASE", row, col);
+                } else {
+                    fireShortPress(row, col, -1);
                 }
-                fireShortPress(row, col, -1);
             }
 
-            // B: Back folder (if inside subfolder, return to parent)
+            // B: Return to the previous page, or to the parent folder
             if (kDown & HidNpadButton_B) {
-                if (deckState.canGoBackOrParent()) {
-                    if (deckState.goParentFolder(ui.getRenderer())) {
-                        if (config.remember_last_folder) {
-                            config.last_folder_id = deckState.getCurrentFolderId();
-                            ws.updateConfig(config);
-                        }
-                        syncCurrentFolder();
-                    }
-                }
+                if (deckState.goBackFolder(ui.getRenderer())) folderChanged();
             }
 
             // L: Previous Page / Folder
             if (kDown & HidNpadButton_L) {
                 if (deckState.prevFolder(ui.getRenderer())) {
-                    if (config.remember_last_folder) {
-                        config.last_folder_id = deckState.getCurrentFolderId();
-                        ws.updateConfig(config);
-                    }
-                    syncCurrentFolder();
+                    folderChanged();
                 }
             }
 
             // R: Next Page / Folder
             if (kDown & HidNpadButton_R) {
                 if (deckState.nextFolder(ui.getRenderer())) {
-                    if (config.remember_last_folder) {
-                        config.last_folder_id = deckState.getCurrentFolderId();
-                        ws.updateConfig(config);
-                    }
-                    syncCurrentFolder();
+                    folderChanged();
                 }
             }
 
@@ -966,10 +985,10 @@ int main(int argc, char* argv[]) {
 
             // ZL / ZR: Adjust focused slider
             if (kDown & HidNpadButton_ZL) {
-                adjustSliderAtFocus(-0.05f);
+                adjustSliderAtFocus(-1);
             }
             if (kDown & HidNpadButton_ZR) {
-                adjustSliderAtFocus(+0.05f);
+                adjustSliderAtFocus(+1);
             }
         }
 #endif
@@ -1009,27 +1028,7 @@ int main(int argc, char* argv[]) {
 
                     if (ui.getSettingsUI().isOpen()) {
                         SettingsEvent sev = ui.getSettingsUI().handleTouch(screenX, screenY, config, deckState, ui.getRenderer());
-                        if (sev == SettingsEvent::ConnectRequested) {
-                            ui.getSettingsUI().close();
-                            connectToDeck();
-                        } else if (sev == SettingsEvent::ResetSessionRequested) {
-                            resetSession();
-                        } else if (sev == SettingsEvent::AutoDiscoverRequested) {
-                            ws.startAutoDiscovery(config.port);
-                        } else if (sev == SettingsEvent::ReloadDeckRequested) {
-                            ws.requestDeckReload();
-                        } else if (sev == SettingsEvent::ProfileChanged) {
-                            ws.updateConfig(config);
-                            ws.requestDeckReload();
-                        } else if (sev == SettingsEvent::FolderChanged) {
-                            ws.updateConfig(config);
-                            syncCurrentFolder();
-                        } else if (sev == SettingsEvent::GridSettingsChanged || sev == SettingsEvent::ConfigChanged) {
-                            ws.updateConfig(config);
-                        } else if (sev == SettingsEvent::CheckUpdateRequested) {
-                            ui.getSettingsUI().setUpdateStatus("GitHub denetleniyor...");
-                            AppUpdater::requestCheck(SWITCHDECK_VERSION_TAG);
-                        }
+                        handleSettingsEvent(sev);
                         break;
                     }
 
@@ -1042,33 +1041,21 @@ int main(int argc, char* argv[]) {
 
                     if (ui.isFolderPrevTouched(screenX, screenY, deckState)) {
                         if (deckState.prevFolder(ui.getRenderer())) {
-                            if (config.remember_last_folder) {
-                                config.last_folder_id = deckState.getCurrentFolderId();
-                                ws.updateConfig(config);
-                            }
-                            syncCurrentFolder();
+                            folderChanged();
                         }
                         break;
                     }
 
                     if (ui.isFolderNextTouched(screenX, screenY, deckState)) {
                         if (deckState.nextFolder(ui.getRenderer())) {
-                            if (config.remember_last_folder) {
-                                config.last_folder_id = deckState.getCurrentFolderId();
-                                ws.updateConfig(config);
-                            }
-                            syncCurrentFolder();
+                            folderChanged();
                         }
                         break;
                     }
 
                     if (!config.show_status_bar && ui.isBackButtonTouched(screenX, screenY, deckState)) {
-                        if (deckState.goParentFolder(ui.getRenderer())) {
-                            if (config.remember_last_folder) {
-                                config.last_folder_id = deckState.getCurrentFolderId();
-                                ws.updateConfig(config);
-                            }
-                            syncCurrentFolder();
+                        if (deckState.goBackFolder(ui.getRenderer())) {
+                            folderChanged();
                         }
                         break;
                     }
@@ -1136,10 +1123,7 @@ int main(int argc, char* argv[]) {
                                     ws.sendUiEvent(btn->sessionId, btn->primaryNodeId, "press-start", nullptr, btn->revision);
                                 }
                             } else {
-                                nlohmann::json req;
-                                req["Method"] = "BUTTON_PRESS";
-                                req["Message"] = std::to_string(r) + "_" + std::to_string(c);
-                                ws.sendText(req.dump());
+                                sendLegacyButton("BUTTON_PRESS", r, c);
                             }
                         }
                     }
@@ -1330,7 +1314,12 @@ int main(int argc, char* argv[]) {
         }
 #endif
 
-        const Uint32 renderInterval = dimAlpha == 0 ? 33 : 100;
+        // Draw often only while something moves or has just changed.
+        Motion motion = ui.motion();
+        if (activeTouchTarget || nowTick - lastActivityTick < 500) motion = Motion::Smooth;
+        else if (nowTick - lastChangeTick < 500) motion = std::max(motion, Motion::Frames);
+        if (config.animations != 0) motion = std::min(motion, Motion::Frames);
+        const Uint32 renderInterval = dimAlpha == 0 ? pacer.interval(motion, nowTick) : 100;
         if (dimAlpha != lastRenderedDim || (dimAlpha < 255 && nowTick - lastRenderTick >= renderInterval)) {
             if (dimAlpha < 255) {
                 const float delta = static_cast<float>(nowTick - lastRenderTick) / 1000.0f;
@@ -1341,6 +1330,7 @@ int main(int argc, char* argv[]) {
             ui.render(config, deckState, ws.getState(), ws.getPingMs(), ws.getStatusMessage(),
                       ws.isDiscovering(), ws.getDiscoveryStatus(), batteryPct, isCharging,
                       dimAlpha, showUpdateModal, updateModalVer, actionError);
+            pacer.rendered(dimAlpha == 0 ? motion : Motion::Still, nowTick, SDL_GetTicks());
         }
 
         const Uint32 loopInterval = dimAlpha == 255 ? 16 : 5;
@@ -1350,12 +1340,15 @@ int main(int argc, char* argv[]) {
 
     ws.stopAutoDiscovery();
     ws.disconnect();
+    ConfigManager::flush();
     AppUpdater::cleanup();
+    HomeShortcut::cleanup();
     deckState.reset(ui.getRenderer());
     ui.shutdown();
 
 #ifdef __SWITCH__
     appletUnhook(&resumeHook);
+    restoreBrightness();
     lblExit();
     appletSetAutoSleepDisabled(false);
     appletSetMediaPlaybackState(false);

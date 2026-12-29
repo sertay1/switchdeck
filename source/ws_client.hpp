@@ -44,6 +44,8 @@ public:
     AppConfig getCurrentConfig() const;
     void updateConfig(const AppConfig& config);
     void resetSession();
+    // Points the saved pairing at a new address of the same computer.
+    void moveSession(const std::string& host, int port);
     std::string takeActionError();
     int getPingMs() const { return pingMs_.load(); }
 
@@ -64,11 +66,14 @@ public:
     void sendUiEvent(const std::string& sessionId, const std::string& nodeId, const std::string& eventName, const nlohmann::json& data, int revision);
     void executeAction(const std::string& widgetId, const std::string& folderId, const std::string& triggerType);
     void requestResourceImage(const std::string& widgetId, const std::string& resourceId, bool musicCover = false);
+    // Keeps an image that could not be shown from being downloaded again right away.
+    void postponeResource(const std::string& resourceId, int seconds);
     void requestDeckReload();
     void requestAppearanceFonts();
     void updateFolderLayout(const std::string& folderId, int rows, int cols, int spacing, int radius);
 
-    void poll();
+    // Returns true when anything arrived.
+    bool poll();
 
 private:
     struct WidgetSessionAttempt {
@@ -119,9 +124,13 @@ private:
     bool fetchDeckFromServer();
     void fetchAppearanceFonts();
 
+    bool exchangeHttp(const std::string& host, int port, const std::string& request, int responseTimeoutMs,
+                      std::string& raw, bool& peerClosed, bool& timedOut);
     bool httpRequest(const std::string& method, const std::string& host, int port, const std::string& path,
                      bool useAuth, const std::string& extraHeaders, const std::string& body,
-                     int& outStatusCode, std::string& outBody);
+                     int& outStatusCode, std::string& outBody, int responseTimeoutMs = 1500);
+    // Status for a request that was sent in full but not answered in time.
+    static constexpr int responsePending = -1;
 
     bool doHandshake(int sock, const std::string& host, int port, const std::string& path, const std::string& subprotocol);
     bool sendFrame(int sock, uint8_t opcode, const uint8_t* payload, size_t length);

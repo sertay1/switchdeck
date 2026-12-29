@@ -32,7 +32,7 @@ Open your PC’s **Macro Deck 3** pages on the Switch. Run macros, change tracks
 
 - **Macros and media** — Use buttons with the touchscreen or Joy-Con, and control Spotify and volume.
 - **Live widgets** — View album art, weather, clocks, timers, and CPU, GPU, and RAM gauges.
-- **Appearance** — Choose the Macro Deck, Light, or OLED Pure Black theme. Dim or black out the idle screen, or put the console to sleep.
+- **Appearance** — Choose the Macro Deck, Light, or OLED Pure Black theme. Pick smooth 60 FPS, balanced 30 FPS, or reduced animations. Dim or black out the idle screen, or put the console to sleep.
 
 <a name="screenshots"></a>
 
@@ -72,7 +72,7 @@ You need a Nintendo Switch running CFW with access to the Homebrew Menu and a PC
 2. On the Switch, open **Settings → Connection & Server → Search Network** to find your PC. You can also enter the IP address and port manually. Macro Deck 3 defaults to port `8193`.
 3. On your PC, open **Devices → Add Device** to get a six-digit code. Enter it on the Switch and select **Connect Now**.
 
-The pairing is saved on your SD card. Pair again if the server address or port changes. For Macro Deck 2, enter your server port manually and leave the code blank.
+The pairing is saved on your SD card. If your PC gets a new address, enter it (or search for it) and select **Same Computer** under Connection & Server to keep the pairing. For Macro Deck 2, enter your server port manually and leave the code blank.
 
 ### Controls
 
@@ -81,10 +81,19 @@ The pairing is saved on your SD card. Pair again if the server address or port c
 | Touch or A | Activate a widget |
 | L / R | Switch pages |
 | ZL / ZR | Adjust a slider |
-| B | Go back |
+| B | Go back to the previous page or parent folder |
 | X / − | Open Settings |
 | Y | Reload the deck or reconnect |
 | + | Exit the app |
+
+### HOME Menu shortcut
+
+Open **Settings → Update → HOME Menu Shortcut** and select **Add Shortcut** twice to start SwitchDeck directly from the HOME Menu. Start SwitchDeck from the Homebrew Menu when you do this.
+
+- Your CFW needs signature patches (sigpatches). Without them, the shortcut appears but does not open.
+- The shortcut is an unofficial title. Going online with Nintendo while it is installed may get the console banned.
+- The shortcut starts the NRO on your SD card, so you do not need to add it again after an update.
+- To remove it, delete the software from the HOME Menu. The NRO and your settings stay on the SD card.
 
 ### Updating
 
@@ -115,7 +124,7 @@ Bilgisayarındaki **Macro Deck 3** sayfalarını Switch’te aç. Oyun veya yay�
 
 - **Makrolar ve medya** — Dokunmatik ekran veya Joy-Con ile düğmeleri kullan, Spotify’ı ve ses seviyesini kontrol et.
 - **Canlı widget’lar** — Albüm kapağını, hava durumunu, saati, sayaçları ve CPU, GPU, RAM göstergelerini görüntüle.
-- **Görünüm** — Macro Deck, Açık veya OLED Tam Siyah temasını seç. Boşta ekranı karart, siyaha al veya konsolu uyut.
+- **Görünüm** — Macro Deck, Açık veya OLED Tam Siyah temasını seç. Animasyonları akıcı (60 FPS), dengeli (30 FPS) veya azaltılmış olarak ayarla. Boşta ekranı karart, siyaha al veya konsolu uyut.
 
 <a name="ekran-goruntuleri"></a>
 
@@ -155,7 +164,7 @@ Homebrew Menu’ye erişebilen CFW’li bir Nintendo Switch ve aynı yerel ağda
 2. Switch’te **Ayarlar → Bağlantı & Sunucu → Ağda Ara** ile bilgisayarını bul. IP adresini ve portu elle de girebilirsin. Macro Deck 3’ün varsayılan portu `8193`.
 3. Bilgisayarda **Cihazlar → Cihaz Ekle** bölümünden altı haneli kod al. Switch’e girip **Şimdi Bağlan**’a bas.
 
-Eşleştirme SD kartta saklanır. Sunucu adresi veya portu değişirse yeniden eşleştir. Macro Deck 2 için sunucu portunu elle gir ve kod alanını boş bırak.
+Eşleştirme SD kartta saklanır. Bilgisayarın adresi değişirse yeni adresi gir veya ağda ara, sonra Bağlantı & Sunucu bölümünde **Aynı Bilgisayar**’ı seçerek eşleştirmeyi koru. Macro Deck 2 için sunucu portunu elle gir ve kod alanını boş bırak.
 
 ### Kontroller
 
@@ -164,10 +173,19 @@ Eşleştirme SD kartta saklanır. Sunucu adresi veya portu değişirse yeniden e
 | Dokunma veya A | Widget’ı çalıştır |
 | L / R | Sayfa değiştir |
 | ZL / ZR | Kaydırıcıyı ayarla |
-| B | Geri dön |
+| B | Önceki sayfaya veya üst klasöre dön |
 | X / − | Ayarları aç |
 | Y | Deck’i yenile veya yeniden bağlan |
 | + | Uygulamadan çık |
+
+### Ana menü kısayolu
+
+SwitchDeck’i doğrudan ana menüden başlatmak için **Ayarlar → Güncelleme → Ana Menü Kısayolu** bölümünde **Kısayol Ekle**’ye iki kez bas. Bunu yaparken SwitchDeck’i Homebrew Menu’den başlatmış ol.
+
+- CFW’de imza yamaları (sigpatches) kurulu olmalı. Yoksa kısayol görünür ama açılmaz.
+- Kısayol resmî olmayan bir başlıktır. Kuruluyken Nintendo’ya çevrimiçi bağlanmak konsolun banlanmasına yol açabilir.
+- Kısayol SD karttaki NRO’yu başlatır, bu yüzden güncellemeden sonra yeniden eklemen gerekmez.
+- Kaldırmak için yazılımı ana menüden sil. NRO ve ayarların SD kartta kalır.
 
 ### Güncelleme
 

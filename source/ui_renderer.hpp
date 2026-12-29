@@ -9,6 +9,8 @@ std::string formatClockDate(const std::tm& date, const std::string& format, int 
 #include "deck_state.hpp"
 #include "ws_client.hpp"
 #include "settings_ui.hpp"
+#include "motion.hpp"
+#include <cmath>
 #include <optional>
 #include <tuple>
 
@@ -36,6 +38,8 @@ public:
                 const std::string& newUpdateVersion = "",
                 const std::string& actionError = "");
     void shutdown();
+    // How soon the picture just drawn is out of date.
+    Motion motion() const { return motion_; }
 
     SDL_Renderer* getRenderer() const { return renderer_; }
     TTF_Font* getFontTiny() const { return fontTiny_; }
@@ -66,6 +70,15 @@ public:
         float step = 0;
         double startAngle = -135;
         double sweep = 270;
+        // Where a point on the screen lies before the surrounding widgets were rotated.
+        struct Turn {
+            double c = 1, s = 0, x = 0, y = 0;
+            SDL_Point operator()(SDL_Point p) const {
+                return {static_cast<int>(std::lround(c * p.x - s * p.y + x)), static_cast<int>(std::lround(s * p.x + c * p.y + y))};
+            }
+            // Additionally undoes a clockwise rotation about a point.
+            Turn undo(double degrees, SDL_FPoint pivot) const;
+        } turn;
 
         float snap(float value) const;
         float valueAt(SDL_Point pointer, SDL_Point previous, float previousLevel, bool beginning) const;
@@ -116,6 +129,19 @@ private:
         Uint64 lastSeen = 0;
     };
     std::map<std::pair<std::string, std::string>, ArtworkTransition> artworkTransitions_;
+    struct Marquee {
+        Uint64 started = 0;
+        Uint64 lastSeen = 0;
+    };
+    std::map<std::tuple<std::string, int, int, int>, Marquee> marquees_; // By text and place.
+    std::vector<SDL_Texture*> rotationLayers_; // One screen-sized layer for each nested rotation.
+    int rotationDepth_ = 0;
+    Motion motion_ = Motion::Still;
+    bool animate_ = true;
+    void needsMotion(Motion motion) { motion_ = std::max(motion_, motion); }
+    SDL_Texture* rotationLayer();
+    // The image for the current moment; animated ones also keep the screen refreshing.
+    SDL_Texture* artworkTexture(const DeckState& state, const std::string& id, Uint64 now, int* w = nullptr, int* h = nullptr);
     std::map<std::tuple<int, bool, std::string>, TTF_Font*> widgetFonts_;
     std::map<std::string, std::string> widgetFontBytes_;
     size_t widgetFontBytesTotal_ = 0;
@@ -159,6 +185,8 @@ private:
     int getTextWidth(TTF_Font* font, const std::string& text) const;
     std::string ellipsizeText(TTF_Font* font, const std::string& text, int maxWidth) const;
     void drawText(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center = false, int maxWidth = 0, bool rightAlign = false, bool dropShadow = false, bool vCenter = false);
+    // Like drawText, but slides text that does not fit instead of cutting it.
+    void drawScrollingText(TTF_Font* font, const std::string& text, int x, int y, SDL_Color color, bool center, int maxWidth, bool rightAlign = false, bool dropShadow = false, bool vCenter = false);
     void drawWrappedText(TTF_Font* font, const std::string& text, const SDL_Rect& area, const std::string& vPos, const std::string& hAlign, SDL_Color color, bool dropShadow = false);
 
     SDL_Window* window_ = nullptr;
