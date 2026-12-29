@@ -214,6 +214,9 @@ int main(int argc, char* argv[]) {
         syncCurrentFolder();
     };
 
+    bool running = true;
+    bool restartRequested = false;
+
     const auto handleSettingsEvent = [&](SettingsEvent sev) {
         if (sev == SettingsEvent::ConnectRequested) {
             ui.getSettingsUI().close();
@@ -241,7 +244,18 @@ int main(int argc, char* argv[]) {
             AppUpdater::requestCheck(SWITCHDECK_VERSION_TAG);
         } else if (sev == SettingsEvent::HomeShortcutRequested) {
             HomeShortcut::requestInstall(nroPath);
+        } else if (sev == SettingsEvent::InstallUpdateRequested) {
+            AppUpdater::requestInstall(nroPath);
+        } else if (sev == SettingsEvent::RestartRequested) {
+            restartRequested = true;
+            running = false;
         }
+    };
+
+    const auto installUpdateFromModal = [&]() {
+        ui.getSettingsUI().syncFromConfig(config);
+        ui.getSettingsUI().openUpdates();
+        AppUpdater::requestInstall(nroPath);
     };
 
     auto performWidgetNavigation = [&](const DeckButton& btn) -> bool {
@@ -680,7 +694,6 @@ int main(int argc, char* argv[]) {
     FramePacer pacer;
     Uint32 lastChangeTick = SDL_GetTicks();
 
-    bool running = true;
     while (running) {
 #ifdef __SWITCH__
         if (!appletMainLoop()) {
@@ -824,6 +837,9 @@ int main(int argc, char* argv[]) {
         }
 
         ui.getSettingsUI().setHomeShortcutStatus(HomeShortcut::status());
+        const auto updateInstall = AppUpdater::installStatus();
+        const bool canInstallUpdate = updateInstall.state == UpdateInstall::State::Available;
+        ui.getSettingsUI().setUpdateInstall(updateInstall);
 
         // Trigger startup update check smoothly after 3.5 seconds (so app boots instantly)
         if (!startupUpdateCheckRequested && (nowTick - bootTick >= 3500)) {
@@ -857,6 +873,7 @@ int main(int argc, char* argv[]) {
             (kDown & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus |
                       HidNpadButton_Minus | HidNpadButton_X | HidNpadButton_Y))) {
             showUpdateModal = false;
+            if ((kDown & HidNpadButton_A) && canInstallUpdate) installUpdateFromModal();
         }
 
         if (wokeFromIdle || modalWasOpen) {
@@ -1022,7 +1039,12 @@ int main(int argc, char* argv[]) {
                     ui.setShowFocusHighlight(false);
 
                     if (showUpdateModal) {
-                        showUpdateModal = false;
+                        if (canInstallUpdate && ui.isUpdateModalInstallTouched(screenX, screenY)) {
+                            showUpdateModal = false;
+                            installUpdateFromModal();
+                        } else if (!canInstallUpdate || ui.isUpdateModalDismissTouched(screenX, screenY)) {
+                            showUpdateModal = false;
+                        }
                         break;
                     }
 
@@ -1305,6 +1327,7 @@ int main(int argc, char* argv[]) {
 #ifdef __SWITCH__
         if (running && config.idle_enabled && config.idle_mode == IdleScreenMode::Sleep &&
             !idleSleepAttempted && !activeTouchTarget && !ui.getSettingsUI().isOpen() && !showUpdateModal &&
+            updateInstall.state != UpdateInstall::State::Downloading &&
             appletGetFocusState() == AppletFocusState_InFocus && nowTick - lastActivityTick >= idleTimeout) {
             idleSleepAttempted = true;
             if (R_FAILED(requestConsoleSleep())) {
@@ -1329,7 +1352,7 @@ int main(int argc, char* argv[]) {
             lastRenderTick = nowTick;
             ui.render(config, deckState, ws.getState(), ws.getPingMs(), ws.getStatusMessage(),
                       ws.isDiscovering(), ws.getDiscoveryStatus(), batteryPct, isCharging,
-                      dimAlpha, showUpdateModal, updateModalVer, actionError);
+                      dimAlpha, showUpdateModal, updateModalVer, actionError, canInstallUpdate);
             pacer.rendered(dimAlpha == 0 ? motion : Motion::Still, nowTick, SDL_GetTicks());
         }
 
@@ -1357,6 +1380,12 @@ int main(int argc, char* argv[]) {
     csrngExit();
     nifmExit();
     romfsExit();
+    // The NRO is closed only now, so this is the first moment it can be replaced.
+    std::string nextNro = AppUpdater::applyInstall();
+    if (nextNro.empty()) nextNro = sdCardPath(nroPath);
+    if (restartRequested && !nextNro.empty() && envHasNextLoad()) {
+        envSetNextLoad(nextNro.c_str(), ("\"" + nextNro + "\"").c_str());
+    }
 #endif
 
     return 0;

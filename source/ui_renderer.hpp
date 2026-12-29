@@ -36,7 +36,8 @@ public:
                 int dimAlpha = 0,
                 bool showUpdateModal = false,
                 const std::string& newUpdateVersion = "",
-                const std::string& actionError = "");
+                const std::string& actionError = "",
+                bool canInstallUpdate = false);
     void shutdown();
     // How soon the picture just drawn is out of date.
     Motion motion() const { return motion_; }
@@ -92,6 +93,7 @@ public:
     bool isBackButtonTouched(int screenX, int screenY, const DeckState& state) const;
     bool isFolderPrevTouched(int screenX, int screenY, const DeckState& state) const;
     bool isFolderNextTouched(int screenX, int screenY, const DeckState& state) const;
+    bool isUpdateModalInstallTouched(int screenX, int screenY) const;
     bool isUpdateModalDismissTouched(int screenX, int screenY) const;
 
     void moveFocus(int dRow, int dCol, int maxRows, int maxCols);
@@ -176,7 +178,7 @@ private:
     void renderCalendarWidget(const DeckButton& btn, const SDL_Rect& drawRect, int radius, const AppConfig& config);
     void renderHistoryGraphWidget(const DeckButton& btn, const SDL_Rect& drawRect, int radius, const AppConfig& config);
     void renderActionButtonWidget(const DeckButton& btn, const SDL_Rect& drawRect, int radius, const AppConfig& config);
-    void renderUpdateModal(const std::string& newVersion);
+    void renderUpdateModal(const std::string& newVersion, bool canInstall, bool isEn);
 
     SDL_Color currentCanvasBg_ = {18, 18, 18, 255};
 
@@ -218,6 +220,7 @@ private:
 
     // Update Modal
     SDL_Rect rectUpdateModalDismiss_ = {530, 440, 220, 48};
+    SDL_Rect rectUpdateModalInstall_ = {0, 0, 0, 0}; // Empty when the update cannot be installed here.
 
     SettingsUI settingsUI_;
 };

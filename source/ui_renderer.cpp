@@ -612,6 +612,11 @@ bool UIRenderer::isFolderNextTouched(int screenX, int screenY, const DeckState& 
     return state.getFolderCount() > 1 && SDL_PointInRect(&point, &rectBarFolderNext_);
 }
 
+bool UIRenderer::isUpdateModalInstallTouched(int screenX, int screenY) const {
+    const auto& rect = rectUpdateModalInstall_;
+    return rect.w > 0 && screenX >= rect.x && screenX <= rect.x + rect.w && screenY >= rect.y && screenY <= rect.y + rect.h;
+}
+
 bool UIRenderer::isUpdateModalDismissTouched(int screenX, int screenY) const {
     return (screenX >= rectUpdateModalDismiss_.x && screenX <= rectUpdateModalDismiss_.x + rectUpdateModalDismiss_.w &&
             screenY >= rectUpdateModalDismiss_.y && screenY <= rectUpdateModalDismiss_.y + rectUpdateModalDismiss_.h);
@@ -646,7 +651,8 @@ void UIRenderer::render(const AppConfig& config,
                         int dimAlpha,
                         bool showUpdateModal,
                         const std::string& newUpdateVersion,
-                        const std::string& actionError)
+                        const std::string& actionError,
+                        bool canInstallUpdate)
 {
     motion_ = Motion::Still;
     animate_ = config.animations != 2;
@@ -663,7 +669,7 @@ void UIRenderer::render(const AppConfig& config,
                            wordmarkFont_ ? wordmarkFont_ : fontMedium_,
                            state, wsState, pingMs, statusMsg, isDiscovering, discoveryStatus, batteryPct, isCharging);
         if (showUpdateModal) {
-            renderUpdateModal(newUpdateVersion);
+            renderUpdateModal(newUpdateVersion, canInstallUpdate, config.language == 1);
         }
         if (dimAlpha > 0) {
             SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
@@ -774,7 +780,7 @@ void UIRenderer::render(const AppConfig& config,
 
     // 5. Update Notification Modal (if new version detected)
     if (showUpdateModal) {
-        renderUpdateModal(newUpdateVersion);
+        renderUpdateModal(newUpdateVersion, canInstallUpdate, config.language == 1);
     }
 
     SDL_RenderPresent(renderer_);
@@ -980,7 +986,7 @@ void UIRenderer::drawBatteryPill(SDL_Renderer* r, TTF_Font* fontSmall, const SDL
     }
 }
 
-void UIRenderer::renderUpdateModal(const std::string& newVersion) {
+void UIRenderer::renderUpdateModal(const std::string& newVersion, bool canInstall, bool isEn) {
     if (!renderer_) return;
 
     boxRGBA(renderer_, 0, 0, SCREEN_W - 1, SCREEN_H - 1, 0, 0, 0, 195);
@@ -997,20 +1003,34 @@ void UIRenderer::renderUpdateModal(const std::string& newVersion) {
 
     SDL_Rect badgeRect = { mx + (mw - 240) / 2, my + 24, 240, 32 };
     drawRoundedBox(renderer_, badgeRect, 16, {34, 197, 94, 230});
-    drawText(fontTiny_, "YENİ GÜNCELLEME MEVCUT", badgeRect.x + badgeRect.w / 2, badgeRect.y + badgeRect.h / 2, {255, 255, 255, 255}, true);
+    drawText(fontTiny_, isEn ? "UPDATE AVAILABLE" : "YENİ GÜNCELLEME MEVCUT", badgeRect.x + badgeRect.w / 2, badgeRect.y + badgeRect.h / 2, {255, 255, 255, 255}, true);
 
-    drawText(fontLarge_, "SwitchDeck Güncellemesi", mx + mw / 2, my + 82, {255, 255, 255, 255}, true);
+    drawText(fontLarge_, isEn ? "SwitchDeck Update" : "SwitchDeck Güncellemesi", mx + mw / 2, my + 82, {255, 255, 255, 255}, true);
 
-    std::string verStr = "Yeni Sürüm: " + (newVersion.empty() ? "Mevcut" : newVersion);
+    std::string verStr = (isEn ? "New version: " : "Yeni Sürüm: ") + newVersion;
     drawText(fontMedium_, verStr, mx + mw / 2, my + 130, {147, 197, 253, 255}, true);
 
-    drawText(fontSmall_, "GitHub üzerinden yeni bir SwitchDeck sürümü yayınlandı.", mx + mw / 2, my + 176, {203, 213, 225, 255}, true);
-    drawText(fontSmall_, "Ayarlar menüsünden veya GitHub Releases sayfasından indirebilirsiniz.", mx + mw / 2, my + 206, {148, 163, 184, 255}, true);
+    drawText(fontSmall_, isEn ? "A new SwitchDeck version is out on GitHub." : "GitHub üzerinden yeni bir SwitchDeck sürümü yayınlandı.", mx + mw / 2, my + 176, {203, 213, 225, 255}, true);
+    const char* hint = canInstall
+        ? (isEn ? "It can be installed now. Your settings and pairing are kept." : "Şimdi kurabilirsin. Ayarların ve eşleştirmen korunur.")
+        : (isEn ? "Download it from the GitHub Releases page." : "GitHub Releases sayfasından indirebilirsin.");
+    drawText(fontSmall_, hint, mx + mw / 2, my + 206, {148, 163, 184, 255}, true);
 
-    rectUpdateModalDismiss_ = { mx + (mw - 240) / 2, my + 248, 240, 48 };
-    drawRoundedBox(renderer_, rectUpdateModalDismiss_, 12, {37, 99, 235, 255});
-    drawRoundedBorder(renderer_, rectUpdateModalDismiss_, 12, 1, {96, 165, 250, 255});
-    drawText(fontNormal_, "Anladım (Kapat)", rectUpdateModalDismiss_.x + rectUpdateModalDismiss_.w / 2, rectUpdateModalDismiss_.y + rectUpdateModalDismiss_.h / 2, {255, 255, 255, 255}, true);
+    const auto button = [this](const SDL_Rect& rect, const char* label, SDL_Color fill, SDL_Color border) {
+        drawRoundedBox(renderer_, rect, 12, fill);
+        drawRoundedBorder(renderer_, rect, 12, 1, border);
+        drawText(fontNormal_, label, rect.x + rect.w / 2, rect.y + rect.h / 2, {255, 255, 255, 255}, true);
+    };
+    if (canInstall) {
+        rectUpdateModalInstall_ = {mx + 24, my + 248, 238, 48};
+        rectUpdateModalDismiss_ = {mx + mw - 262, my + 248, 238, 48};
+        button(rectUpdateModalInstall_, isEn ? "Install (A)" : "Şimdi Kur (A)", {22, 163, 74, 255}, {74, 222, 128, 255});
+        button(rectUpdateModalDismiss_, isEn ? "Later (B)" : "Daha Sonra (B)", {51, 65, 85, 255}, {100, 116, 139, 255});
+    } else {
+        rectUpdateModalInstall_ = {0, 0, 0, 0};
+        rectUpdateModalDismiss_ = {mx + (mw - 240) / 2, my + 248, 240, 48};
+        button(rectUpdateModalDismiss_, isEn ? "Close" : "Anladım (Kapat)", {37, 99, 235, 255}, {96, 165, 250, 255});
+    }
 }
 
 void UIRenderer::renderEmptyCell(const SDL_Rect& rect, int radius, bool isFocused, int theme) {

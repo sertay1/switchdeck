@@ -8,6 +8,7 @@
 *.map
 /widget-tests*
 /shortcut-dump*
+/update-test*
 
 # Local release packages and settings (config.ini can hold pairing secrets)
 /Release/

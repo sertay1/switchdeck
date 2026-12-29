@@ -41,6 +41,12 @@ void SettingsUI::open() {
     focusedRow_ = 0;
 }
 
+void SettingsUI::openUpdates() {
+    open();
+    activeTab_ = static_cast<int>(SettingsTab::Update);
+    focusedRow_ = 1;
+}
+
 void SettingsUI::close() {
     isOpen_ = false;
     forgetConfirmUntil_ = 0;
@@ -576,9 +582,35 @@ void SettingsUI::render(SDL_Renderer* renderer,
             const char* title;
             std::string sub;
         };
+        const auto install = updateInstall_.state;
+        std::string updateText = updateStatusMsg_;
+        const char* updateLabel = isEn ? "Check Updates" : "Güncellemeleri Denetle";
+        if (install == UpdateInstall::State::Available) {
+            updateText = updateInstall_.version + (isEn ? " is available. Your settings are kept." : " hazır. Ayarların korunur.");
+            updateLabel = isEn ? "Install Update" : "Güncellemeyi Kur";
+        } else if (install == UpdateInstall::State::Downloading) {
+            updateText = updateInstall_.version + (isEn ? " is downloading. Do not close the app." : " indiriliyor. Uygulamayı kapatma.");
+            updateLabel = nullptr;
+        } else if (install == UpdateInstall::State::Ready) {
+            updateText = updateInstall_.version + (isEn ? " is ready. Restart to finish." : " hazır. Bitirmek için yeniden başlat.");
+            updateLabel = isEn ? "Restart" : "Yeniden Başlat";
+        } else if (install == UpdateInstall::State::Failed) {
+            updateLabel = isEn ? "Try Again" : "Tekrar Dene";
+            switch (updateInstall_.error) {
+                case UpdateInstall::Error::NotOnSdCard:
+                    updateText = isEn ? "Start SwitchDeck from the SD card to update it." : "Güncellemek için SwitchDeck'i SD karttan başlat."; break;
+                case UpdateInstall::Error::Storage:
+                    updateText = isEn ? "Could not write to the SD card. Check the free space." : "SD karta yazılamadı. Boş alanı kontrol et."; break;
+                case UpdateInstall::Error::Damaged:
+                    updateText = isEn ? "The downloaded file is damaged. Nothing was changed." : "İnen dosya bozuk. Hiçbir şey değiştirilmedi."; break;
+                default:
+                    updateText = isEn ? "Download failed. Check your connection." : "İndirilemedi. Bağlantını kontrol et."; break;
+            }
+        }
+        const auto updateProgress = "%" + std::to_string(updateInstall_.percent);
         UpdRowInfo rows[2] = {
             {isEn ? "Installed Version" : "Yüklü Sürüm", "SwitchDeck " SWITCHDECK_VERSION_TAG},
-            {isEn ? "Check Online Update" : "Çevrimiçi Güncelleme Kontrolü", updateStatusMsg_}
+            {isEn ? "Check Online Update" : "Çevrimiçi Güncelleme Kontrolü", updateText}
         };
 
         for (int r = 0; r < 2; ++r) {
@@ -595,7 +627,9 @@ void SettingsUI::render(SDL_Renderer* renderer,
                 drawPillButton(renderer, fontNormal, SWITCHDECK_VERSION_TAG, rc.btnAction, {22, 163, 74, 255}, {255, 255, 255, 255});
             } else if (r == 1) {
                 rc.btnAction = {rc.cardRect.x + rc.cardRect.w - 260, rc.cardRect.y + 28, 236, 48};
-                drawPillButton(renderer, fontNormal, isEn ? "Check Updates" : "Güncellemeleri Denetle", rc.btnAction, {37, 99, 235, 255}, {255, 255, 255, 255});
+                drawPillButton(renderer, fontNormal, updateLabel ? updateLabel : updateProgress, rc.btnAction,
+                               install == UpdateInstall::State::Available || install == UpdateInstall::State::Ready
+                                   ? SDL_Color{22, 163, 74, 255} : SDL_Color{37, 99, 235, 255}, {255, 255, 255, 255});
             }
             currentRowRects_.push_back(rc);
         }
@@ -959,8 +993,13 @@ SettingsEvent SettingsUI::adjustRow(int tab, int row, int dir, bool isClick, App
 
     } else if (tab == static_cast<int>(SettingsTab::Update)) {
         if (row == 1 && isClick) {
-            updateStatusMsg_ = "GitHub kontrol edildi: Sürümünüz Güncel (" SWITCHDECK_VERSION_TAG ")";
-            return SettingsEvent::CheckUpdateRequested;
+            switch (updateInstall_.state) {
+                case UpdateInstall::State::Available:
+                case UpdateInstall::State::Failed: return SettingsEvent::InstallUpdateRequested;
+                case UpdateInstall::State::Downloading: return SettingsEvent::None;
+                case UpdateInstall::State::Ready: return SettingsEvent::RestartRequested;
+                default: return SettingsEvent::CheckUpdateRequested;
+            }
         }
         if (row == 2) {
             if (!isClick || shortcutStatus_.state == HomeShortcut::State::Working) return SettingsEvent::None;

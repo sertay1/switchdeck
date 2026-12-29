@@ -1,5 +1,6 @@
 #include "home_shortcut.hpp"
 #include "nca_builder.hpp"
+#include "update_package.hpp"
 #include <mutex>
 #include <thread>
 #ifdef __SWITCH__
@@ -314,10 +315,10 @@ void HomeShortcut::requestInstall(const std::string& nroPath) {
 
     Status problem;
 #ifdef __SWITCH__
-    const std::string path = !nroPath.empty() && nroPath.front() == '/' ? "sdmc:" + nroPath : nroPath;
+    const auto path = sdCardPath(nroPath);
     if (runningFromShortcut()) {
         problem.state = State::RunningFromShortcut;
-    } else if (path.compare(0, 6, "sdmc:/") != 0 || path.size() >= 512) {
+    } else if (path.empty()) {
         problem.state = State::NotOnSdCard;
     } else {
         s_thread = std::thread([path]() {

@@ -19,7 +19,7 @@ ROMFS		:=	romfs
 
 APP_TITLE	:=	SwitchDeck
 APP_AUTHOR	:=	SertAy
-APP_VERSION	:=	1.0.1
+APP_VERSION	:=	1.0.2
 ICON		:=	icon.jpg
 
 #---------------------------------------------------------------------------------

@@ -9,6 +9,8 @@
 #include <array>
 #include <charconv>
 #include <optional>
+#include <cstdio>
+#include <vector>
 
 #ifdef __SWITCH__
 #include <switch.h>
@@ -21,6 +23,8 @@ static bool s_hasResult = false;
 static bool s_isChecking = false;
 static bool s_hasNewQr = false;
 static UpdateCheckResult s_result;
+static UpdateInstall s_install;
+static std::string s_installPath;
 
 static std::optional<std::array<int, 3>> parseReleaseVersion(const std::string& tag) {
     std::array<int, 3> version{};
@@ -63,6 +67,31 @@ static bool configureHttps(CURL* curl) {
 #endif
 }
 
+static std::string fileSha256(const std::string& path) {
+    std::string hex;
+#ifdef __SWITCH__
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return hex;
+    std::vector<unsigned char> buffer(256 * 1024);
+    Sha256Context context;
+    sha256ContextCreate(&context);
+    size_t count;
+    while ((count = std::fread(buffer.data(), 1, buffer.size(), file)) > 0) sha256ContextUpdate(&context, buffer.data(), count);
+    const bool complete = std::ferror(file) == 0;
+    std::fclose(file);
+    if (!complete) return hex;
+    unsigned char hash[SHA256_HASH_SIZE];
+    sha256ContextGetHash(&context, hash);
+    for (const auto byte : hash) {
+        hex += "0123456789abcdef"[byte >> 4];
+        hex += "0123456789abcdef"[byte & 15];
+    }
+#else
+    (void)path;
+#endif
+    return hex;
+}
+
 void AppUpdater::init() {
     s_stop = false;
     curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -71,9 +100,11 @@ void AppUpdater::init() {
 void AppUpdater::requestCheck(const std::string& currentVersion) {
     {
         std::lock_guard<std::mutex> lock(s_mutex);
-        if (s_isChecking) return;
+        if (s_isChecking || s_install.state == UpdateInstall::State::Downloading ||
+            s_install.state == UpdateInstall::State::Ready) return;
         s_isChecking = true;
         s_hasResult = false;
+        s_install = {};
     }
 
     if (s_thread.joinable()) {
@@ -155,9 +186,7 @@ void AppUpdater::requestCheck(const std::string& currentVersion) {
                 }
                 res.latestVersion = tag;
                 res.releaseNotes = j.value("name", "");
-                if (j.contains("assets") && j["assets"].is_array() && !j["assets"].empty()) {
-                    res.downloadUrl = j["assets"][0].value("browser_download_url", "");
-                }
+                res.package = findUpdatePackage(j);
 
                 if (latest && installed && *latest > *installed) {
                     res.hasUpdate = true;
@@ -223,7 +252,99 @@ void AppUpdater::requestCheck(const std::string& currentVersion) {
         s_result = res;
         s_hasResult = true;
         s_isChecking = false;
+        s_install = {};
+        if (res.hasUpdate && !res.package.url.empty()) {
+            s_install.state = UpdateInstall::State::Available;
+            s_install.version = res.latestVersion;
+        }
     });
+}
+
+static size_t writeFile(void* contents, size_t size, size_t count, void* file) {
+    return std::fwrite(contents, size, count, static_cast<std::FILE*>(file)) * size;
+}
+
+static int reportProgress(void* expected, curl_off_t, curl_off_t received, curl_off_t, curl_off_t) {
+    const auto total = *static_cast<const uint64_t*>(expected);
+    if (s_stop || static_cast<uint64_t>(received) > total) return 1;
+    std::lock_guard<std::mutex> lock(s_mutex);
+    s_install.percent = static_cast<int>(static_cast<uint64_t>(received) * 100 / total);
+    return 0;
+}
+
+static UpdateInstall::Error downloadPackage(const UpdatePackage& package, const std::string& target) {
+    using Error = UpdateInstall::Error;
+    std::FILE* file = std::fopen(target.c_str(), "wb");
+    if (!file) return Error::Storage;
+    std::setvbuf(file, nullptr, _IOFBF, 256 * 1024);
+
+    CURL* curl = curl_easy_init();
+    CURLcode result = CURLE_FAILED_INIT;
+    if (curl) {
+        uint64_t expected = package.size;
+        const bool tlsReady = configureHttps(curl);
+        curl_easy_setopt(curl, CURLOPT_URL, package.url.c_str());
+        curl_easy_setopt(curl, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTPS));
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchDeck-App");
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeFile);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, file);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, reportProgress);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &expected);
+        if (tlsReady) result = curl_easy_perform(curl);
+        curl_easy_cleanup(curl);
+    }
+    const bool written = std::fclose(file) == 0;
+    if (result == CURLE_WRITE_ERROR || (result == CURLE_OK && !written)) return Error::Storage;
+    if (result != CURLE_OK) return Error::Download;
+    // Reads the file back, so SD card errors are found too.
+    return isCompleteNro(target, package.size) && fileSha256(target) == package.sha256 ? Error::None : Error::Damaged;
+}
+
+void AppUpdater::requestInstall(const std::string& nroPath) {
+    using State = UpdateInstall::State;
+    const auto path = sdCardPath(nroPath);
+    UpdatePackage package;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_isChecking || (s_install.state != State::Available && s_install.state != State::Failed)) return;
+        if (path.empty()) {
+            s_install.state = State::Failed;
+            s_install.error = UpdateInstall::Error::NotOnSdCard;
+            return;
+        }
+        package = s_result.package;
+        s_install.state = State::Downloading;
+        s_install.error = UpdateInstall::Error::None;
+        s_install.percent = 0;
+        s_installPath = path;
+    }
+    if (s_thread.joinable()) s_thread.join();
+    s_thread = std::thread([package, path]() {
+        const auto target = path + ".new";
+        const auto error = downloadPackage(package, target);
+        if (error != UpdateInstall::Error::None) std::remove(target.c_str());
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_install.error = error;
+        s_install.state = error == UpdateInstall::Error::None ? State::Ready : State::Failed;
+    });
+}
+
+UpdateInstall AppUpdater::installStatus() {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    return s_install;
+}
+
+std::string AppUpdater::applyInstall() {
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_install.state != UpdateInstall::State::Ready) return {};
+    s_install = {};
+    return replaceFile(s_installPath, s_installPath + ".new") ? s_installPath : std::string();
 }
 
 bool AppUpdater::poll(UpdateCheckResult& outResult) {

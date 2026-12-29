@@ -7,6 +7,10 @@ Proje kökünden:
 
 Windows'ta son komut widget-tests.exe olarak çalıştırılır. Clang++ da kullanılabilir.
 
+Güncelleme dosyasının seçimi, denetimi ve değiştirilmesi (indirme dahil değil):
+  g++ -std=c++17 -Isource -Iinclude tests/update_package_test.cpp source/update_package.cpp -o update-test
+  ./update-test
+
 Ana menü kısayolu dosyaları ("make" sonrasında; devkitPro araçlarıyla karşılaştırır):
   g++ -std=c++17 -Isource tests/shortcut_dump.cpp source/nca_builder.cpp -o shortcut-dump
   python tests/check_shortcut.py shortcut-dump SwitchDeck.nro

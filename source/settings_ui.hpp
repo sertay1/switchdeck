@@ -7,6 +7,7 @@
 #include "ws_client.hpp"
 #include "deck_state.hpp"
 #include "home_shortcut.hpp"
+#include "updater.hpp"
 
 enum class SettingsTab : int {
     Connection = 0,
@@ -36,6 +37,8 @@ enum class SettingsEvent {
     FolderChanged,
     ProfileChanged,
     CheckUpdateRequested,
+    InstallUpdateRequested,
+    RestartRequested,
     HomeShortcutRequested
 };
 
@@ -48,6 +51,7 @@ public:
     void releaseTextures();
     void syncFromConfig(const AppConfig& config);
     void open();
+    void openUpdates();
     void close();
     bool isOpen() const { return isOpen_; }
 
@@ -75,6 +79,7 @@ public:
     std::string getPairingCode() const { return config_.pairing_code; }
 
     void setUpdateStatus(const std::string& msg) { updateStatusMsg_ = msg; }
+    void setUpdateInstall(const UpdateInstall& install) { updateInstall_ = install; }
     void setHomeShortcutStatus(const HomeShortcut::Status& status) { shortcutStatus_ = status; }
     // True while the entered address differs from the one the saved pairing belongs to.
     void setSessionMovable(bool movable) { sessionMovable_ = movable; }
@@ -103,6 +108,7 @@ private:
     Uint32 forgetConfirmUntil_ = 0; // 0 = not waiting for a second press
     Uint32 shortcutConfirmUntil_ = 0;
     HomeShortcut::Status shortcutStatus_;
+    UpdateInstall updateInstall_;
     int activeTab_ = 0;
     int focusedRow_ = 0;
     ActiveField activeField_ = ActiveField::PairingCode;

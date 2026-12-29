@@ -97,7 +97,9 @@ Open **Settings → Update → HOME Menu Shortcut** and select **Add Shortcut** 
 
 ### Updating
 
-Copy the new `SwitchDeck.nro` to `SD:/switch/SwitchDeck/` and replace the old NRO.
+Open **Settings → Update → Check Updates**, select **Install Update**, then **Restart**. SwitchDeck downloads the new version from GitHub and checks it before replacing the old one. Your settings and pairing are kept.
+
+This works from v1.0.2 on. To update an older version, or without an internet connection, copy the new `SwitchDeck.nro` to `SD:/switch/SwitchDeck/` and replace the old NRO.
 
 <details>
 <summary>Build from source</summary>
@@ -189,7 +191,9 @@ SwitchDeck’i doğrudan ana menüden başlatmak için **Ayarlar → Güncelleme
 
 ### Güncelleme
 
-Yeni `SwitchDeck.nro` dosyasını `SD:/switch/SwitchDeck/` klasörüne kopyalayıp eski NRO’nun üzerine yaz.
+**Ayarlar → Güncelleme → Güncellemeleri Denetle**’ye bas, ardından **Güncellemeyi Kur** ve **Yeniden Başlat**’ı seç. SwitchDeck yeni sürümü GitHub’dan indirir ve eskisiyle değiştirmeden önce denetler. Ayarların ve eşleştirmen korunur.
+
+Bu özellik v1.0.2 ile başlar. Daha eski bir sürümü güncellemek için veya internet yoksa yeni `SwitchDeck.nro` dosyasını `SD:/switch/SwitchDeck/` klasörüne kopyalayıp eski NRO’nun üzerine yaz.
 
 <details>
 <summary>Kaynak koddan derleme</summary>
